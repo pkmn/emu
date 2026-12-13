@@ -1,0 +1,605 @@
+const build_options = @import("build_options");
+const gb = @import("gb.zig");
+const std = @import("std");
+
+const expect = std.testing.expect;
+const expectEqual = std.testing.expectEqual;
+const expectEqualStrings = std.testing.expectEqualStrings;
+const expectError = std.testing.expectError;
+
+const FlatBus = struct {
+    ram: [65536]u8 = @splat(0),
+
+    pub inline fn read(self: *const FlatBus, addr: u16) u8 {
+        return self.ram[addr];
+    }
+
+    pub inline fn write(self: *FlatBus, addr: u16, val: u8) void {
+        self.ram[addr] = val;
+    }
+};
+
+fn testRom(comptime banks: usize) [banks * 0x4000]u8 {
+    return @splat(0);
+}
+
+test "CPU arithmetic flags DAA" {
+    var bus: FlatBus = .{};
+    // LD A, 0x15; ADD A, 0x27; DAA; SUB 0x18; DAA; HALT
+    const prog = [_]u8{ 0x3E, 0x15, 0xC6, 0x27, 0x27, 0xD6, 0x18, 0x27, 0x76 };
+    @memcpy(bus.ram[0x0100 .. 0x0100 + prog.len], &prog);
+
+    var cpu: gb.Cpu = .{ .pc = 0x0100, .sp = 0xFFFE };
+    _ = cpu.step(&bus); // LD A, 0x15
+    try expectEqual(@as(u8, 0x15), cpu.a);
+    _ = cpu.step(&bus); // ADD A, 0x27 -> 0x3C
+    try expectEqual(@as(u8, 0x3C), cpu.a);
+    _ = cpu.step(&bus); // DAA -> 0x42 (BCD 15 + 27 = 42)
+    try expectEqual(@as(u8, 0x42), cpu.a);
+    try expect(!cpu.flagZ());
+    try expect(!cpu.flagC());
+    _ = cpu.step(&bus); // SUB 0x18
+    _ = cpu.step(&bus); // DAA -> 0x24 (BCD 42 - 18 = 24)
+    try expectEqual(@as(u8, 0x24), cpu.a);
+    try expect(cpu.flagN());
+    _ = cpu.step(&bus); // HALT
+    try expect(cpu.halted);
+}
+
+test "CPU EI delay" {
+    var bus: FlatBus = .{};
+    // EI; NOP; NOP
+    bus.ram[0x0100] = 0xFB;
+    bus.ram[0x0101] = 0x00;
+    bus.ram[0x0102] = 0x00;
+    // Serial interrupt handler at 0x0058: LD A, 0x42; RETI
+    bus.ram[0x0058] = 0x3E;
+    bus.ram[0x0059] = 0x42;
+    bus.ram[0x005A] = 0xD9;
+    bus.ram[0xFFFF] = gb.cpu.INT_SERIAL;
+    bus.ram[0xFF0F] = gb.cpu.INT_SERIAL;
+
+    var cpu: gb.Cpu = .{ .pc = 0x0100, .sp = 0xD000 };
+    // EI takes effect AFTER the following instruction
+    _ = cpu.step(&bus);
+    try expect(!cpu.ime);
+    try expectEqual(@as(u16, 0x0101), cpu.pc);
+    // NOP executes, then IME becomes true
+    _ = cpu.step(&bus);
+    try expect(cpu.ime);
+    try expectEqual(@as(u16, 0x0102), cpu.pc);
+    // Now serial interrupt fires
+    try expectEqual(@as(u8, 5), cpu.step(&bus));
+    try expect(!cpu.ime);
+    try expectEqual(@as(u16, 0x0058), cpu.pc);
+    try expectEqual(@as(u8, 0), bus.ram[0xFF0F]);
+    // Handler runs and RETI restores PC and IME
+    _ = cpu.step(&bus);
+    _ = cpu.step(&bus);
+    try expectEqual(@as(u8, 0x42), cpu.a);
+    try expectEqual(@as(u16, 0x0102), cpu.pc);
+    try expect(cpu.ime);
+}
+
+test "CPU interrupt priority" {
+    var bus: FlatBus = .{};
+    // VBlank ISR at 0x0040: RETI; Serial ISR at 0x0058: RETI
+    bus.ram[0x0040] = 0xD9;
+    bus.ram[0x0058] = 0xD9;
+    bus.ram[0xFFFF] = gb.cpu.INT_VBLANK | gb.cpu.INT_SERIAL;
+    bus.ram[0xFF0F] = gb.cpu.INT_VBLANK | gb.cpu.INT_SERIAL;
+
+    var cpu: gb.Cpu = .{ .pc = 0x0100, .sp = 0xD000, .ime = true };
+    // VBlank (bit 0) wins over Serial (bit 3)
+    try expectEqual(@as(u8, 5), cpu.step(&bus));
+    try expectEqual(@as(u16, 0x0040), cpu.pc);
+    try expectEqual(gb.cpu.INT_SERIAL, bus.ram[0xFF0F]);
+    // RETI re-enables IME, then Serial fires next
+    _ = cpu.step(&bus);
+    try expectEqual(@as(u16, 0x0100), cpu.pc);
+    try expectEqual(@as(u8, 5), cpu.step(&bus));
+    try expectEqual(@as(u16, 0x0058), cpu.pc);
+    try expectEqual(@as(u8, 0), bus.ram[0xFF0F]);
+}
+
+test "CPU HALT wake IME disabled" {
+    var bus: FlatBus = .{};
+    // HALT; LD A, 0x99
+    bus.ram[0x0100] = 0x76;
+    bus.ram[0x0101] = 0x3E;
+    bus.ram[0x0102] = 0x99;
+    bus.ram[0xFFFF] = gb.cpu.INT_SERIAL;
+
+    var cpu: gb.Cpu = .{ .pc = 0x0100, .sp = 0xD000, .ime = false };
+    _ = cpu.step(&bus); // HALT
+    try expect(cpu.halted);
+    _ = cpu.step(&bus); // Still halted with no pending interrupt
+    try expect(cpu.halted);
+    try expectEqual(@as(u16, 0x0101), cpu.pc);
+
+    // Pending interrupt wakes CPU without jumping to ISR or clearing IF
+    bus.ram[0xFF0F] = gb.cpu.INT_SERIAL;
+    _ = cpu.step(&bus);
+    try expect(!cpu.halted);
+    try expectEqual(@as(u8, 0x99), cpu.a);
+    try expectEqual(gb.cpu.INT_SERIAL, bus.ram[0xFF0F]);
+}
+
+test "CPU HALT bug" {
+    var bus: FlatBus = .{};
+    // HALT; INC A (0x3C) -> with IME=0 and IE&IF!=0, INC A is fetched twice
+    bus.ram[0x0100] = 0x76;
+    bus.ram[0x0101] = 0x3C;
+    bus.ram[0xFFFF] = gb.cpu.INT_VBLANK;
+    bus.ram[0xFF0F] = gb.cpu.INT_VBLANK;
+
+    var cpu: gb.Cpu = .{ .pc = 0x0100, .sp = 0xD000, .ime = false, .a = 0 };
+    _ = cpu.stepInstruction(&bus); // HALT triggers halt_bug
+    try expect(!cpu.halted);
+    try expect(cpu.halt_bug);
+    _ = cpu.stepInstruction(&bus); // Executes INC A without advancing PC
+    try expectEqual(@as(u8, 1), cpu.a);
+    try expectEqual(@as(u16, 0x0101), cpu.pc);
+    _ = cpu.stepInstruction(&bus); // Executes INC A again, now advancing PC
+    try expectEqual(@as(u8, 2), cpu.a);
+    try expectEqual(@as(u16, 0x0102), cpu.pc);
+}
+
+test "CPU stack SP signed offset" {
+    var bus: FlatBus = .{};
+    // ADD SP, -1 (0xE8 0xFF); LD HL, SP+2 (0xF8 0x02)
+    bus.ram[0x0100] = 0xE8;
+    bus.ram[0x0101] = 0xFF;
+    bus.ram[0x0102] = 0xF8;
+    bus.ram[0x0103] = 0x02;
+
+    var cpu: gb.Cpu = .{ .pc = 0x0100, .sp = 0xD001 };
+    cpu.setAF(0x12FF);
+    try expectEqual(@as(u16, 0x12F0), cpu.af());
+
+    _ = cpu.step(&bus);
+    try expectEqual(@as(u16, 0xD000), cpu.sp);
+    try expect(cpu.flagC());
+    try expect(cpu.flagH());
+    _ = cpu.step(&bus);
+    try expectEqual(@as(u16, 0xD002), cpu.hl());
+    try expect(!cpu.flagC());
+    try expect(!cpu.flagH());
+}
+
+test "Machine PC trap hook" {
+    var rom = testRom(2);
+    // 0x0100: CALL 0x0200; LD B, 0x77
+    rom[0x0100] = 0xCD;
+    rom[0x0101] = 0x00;
+    rom[0x0102] = 0x02;
+    rom[0x0103] = 0x06;
+    rom[0x0104] = 0x77;
+    // 0x0200: LD A, 0x11; RET
+    rom[0x0200] = 0x3E;
+    rom[0x0201] = 0x11;
+    rom[0x0202] = 0xC9;
+
+    var m = gb.Machine.init(&rom);
+    m.cpu.pc = 0x0100;
+    m.cpu.sp = 0xD000;
+    m.bus.addTrap(gb.Trap.ANY_BANK, 0x0200, 42);
+
+    try expectEqual(@as(?u16, null), m.step()); // CALL 0x0200
+    try expectEqual(@as(?u16, 42), m.step()); // Hits trap at 0x0200 before executing LD A, 0x11
+    try expectEqual(@as(u8, 0), m.cpu.a);
+    // Synthetic return skips 0x0200 body
+    m.cpu.a = 0x55;
+    m.ret();
+    try expectEqual(@as(u16, 0x0103), m.cpu.pc);
+    try expectEqual(@as(?u16, null), m.step()); // LD B, 0x77
+    try expectEqual(@as(u8, 0x55), m.cpu.a);
+    try expectEqual(@as(u8, 0x77), m.cpu.b);
+
+    // stepNoTrap executes past a trap at current PC
+    m.cpu.pc = 0x0200;
+    m.stepNoTrap();
+    try expectEqual(@as(u8, 0x11), m.cpu.a);
+}
+
+test "Bus MBC3 ROM banking" {
+    var rom = testRom(4);
+    rom[0x0000] = 0xAA;
+    rom[0x4000] = 0x11; // bank 1
+    rom[0x8000] = 0x22; // bank 2
+    rom[0xC000] = 0x33; // bank 3
+
+    var bus = gb.Bus.init(&rom);
+    try expectEqual(@as(u8, 0xAA), bus.read(0x0000));
+    try expectEqual(@as(u8, 0x11), bus.read(0x4000));
+
+    // Bank 0 remaps to bank 1
+    bus.write(0x2000, 0);
+    try expectEqual(@as(u8, 0x11), bus.read(0x4000));
+    bus.write(0x2000, 2);
+    try expectEqual(@as(u8, 0x22), bus.read(0x4000));
+    // Wraps against 4-bank mask (7 & 3 == 3)
+    bus.write(0x2000, 7);
+    try expectEqual(@as(u8, 0x33), bus.read(0x4000));
+    try expectEqual(@as(u8, 0x22), bus.readRomBank(2, 0x4000));
+    try expectEqual(@as(u8, 0xAA), bus.readRomBank(2, 0x0000));
+}
+
+test "Bus MBC3 SRAM banking" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    // Disabled SRAM reads 0xFF and ignores writes
+    bus.write(0xA000, 0x12);
+    try expectEqual(@as(u8, 0xFF), bus.read(0xA000));
+
+    // Enable SRAM (lower nibble 0x0A)
+    bus.write(0x0000, 0x0A);
+    bus.write(0x4000, 0);
+    bus.write(0xA000, 0x12);
+    bus.write(0x4000, 2);
+    bus.write(0xA000, 0x34);
+    try expectEqual(@as(u8, 0x34), bus.read(0xA000));
+    bus.write(0x4000, 0);
+    try expectEqual(@as(u8, 0x12), bus.read(0xA000));
+
+    // RTC register select (>= 0x08) reads 0 and does not corrupt SRAM
+    bus.write(0x4000, 0x08);
+    bus.write(0xA000, 0x99);
+    try expectEqual(@as(u8, 0x00), bus.read(0xA000));
+    bus.write(0x4000, 0);
+    try expectEqual(@as(u8, 0x12), bus.read(0xA000));
+}
+
+test "Bus echo RAM mirror" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    bus.write(0xC123, 0xAB);
+    try expectEqual(@as(u8, 0xAB), bus.read(0xE123));
+    bus.write(0xE456, 0xCD);
+    try expectEqual(@as(u8, 0xCD), bus.read(0xC456));
+}
+
+test "Bus OAM DMA transfer" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    bus.writeByteDirect(0xC100, 0x5A);
+    bus.writeByteDirect(0xC19F, 0xA5);
+    bus.write(0xFF46, 0xC1);
+    try expectEqual(@as(u8, 0x5A), bus.oam[0]);
+    try expectEqual(@as(u8, 0xA5), bus.oam[0x9F]);
+}
+
+test "Bus DIV LY STAT hardware tick" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    // 64 M-cycles = 256 T-cycles -> DIV increments by 1
+    bus.tick(64);
+    try expectEqual(@as(u8, 1), bus.read(0xFF00 + gb.IO.DIV));
+    // Any write resets DIV
+    bus.write(0xFF00 + gb.IO.DIV, 0xFF);
+    try expectEqual(@as(u8, 0), bus.read(0xFF00 + gb.IO.DIV));
+
+    // LY starts at 144 (VBlank -> STAT mode 1); 114 M-cycles = 456 T-cycles advances 1 scanline
+    try expectEqual(@as(u8, 1), bus.read(0xFF00 + gb.IO.STAT) & 0x03);
+    bus.vblank_irq = true;
+    for (0..10) |_| bus.tick(114); // 144 -> 154 == 0
+    try expectEqual(@as(u8, 0), bus.read(0xFF00 + gb.IO.LY));
+    try expectEqual(@as(u8, 0), bus.read(0xFF00 + gb.IO.STAT) & 0x03);
+    for (0..144) |_| bus.tick(114); // 0 -> 144 raises INT_VBLANK
+    try expectEqual(@as(u8, 144), bus.read(0xFF00 + gb.IO.LY));
+    try expect((bus.read(0xFF00 + gb.IO.IF) & gb.cpu.INT_VBLANK) != 0);
+}
+
+test "Bus JOYP matrix select" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    // Press Right (bit 0 = 0) and A (bit 4 = 0)
+    bus.joypad = 0xFF & ~@as(u8, 0x11);
+    // Select d-pad (bit 4 low, bit 5 high)
+    bus.write(0xFF00 + gb.IO.JOYP, 0x20);
+    try expectEqual(@as(u8, 0x0E), bus.read(0xFF00 + gb.IO.JOYP) & 0x0F);
+    // Select buttons (bit 5 low, bit 4 high)
+    bus.write(0xFF00 + gb.IO.JOYP, 0x10);
+    try expectEqual(@as(u8, 0x0E), bus.read(0xFF00 + gb.IO.JOYP) & 0x0F);
+    // Neither selected
+    bus.write(0xFF00 + gb.IO.JOYP, 0x30);
+    try expectEqual(@as(u8, 0x0F), bus.read(0xFF00 + gb.IO.JOYP) & 0x0F);
+}
+
+test "Bus banked PC traps" {
+    const rom = testRom(4);
+    var bus = gb.Bus.init(&rom);
+
+    bus.addTrap(2, 0x4567, 7);
+    bus.addTrap(gb.Trap.ANY_BANK, 0x0123, 9);
+    bus.write(0x2000, 3);
+    try expectEqual(@as(?u16, null), bus.lookupTrap(0x4567));
+    bus.write(0x2000, 2);
+    try expectEqual(@as(?u16, 7), bus.lookupTrap(0x4567));
+    try expectEqual(@as(?u16, 9), bus.lookupTrap(0x0123));
+    try expectEqual(@as(?u16, null), bus.lookupTrap(0xC000));
+}
+
+test "Bus uninitialized RAM tracking" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    bus.track_uninit = true;
+    bus.trace_pc = 0x4123;
+    // peek does not record
+    _ = bus.peek(0xC500);
+    try expectEqual(@as(usize, 0), bus.uninit_count);
+
+    // Duplicate uninit reads to the same address are deduplicated
+    _ = bus.read(0xC500);
+    _ = bus.read(0xC500);
+    try expectEqual(@as(usize, 1), bus.uninit_count);
+    try expectEqual(@as(u16, 0xC500), bus.uninit_reads[0].addr);
+    try expectEqual(@as(u16, 0x4123), bus.uninit_reads[0].pc);
+
+    // Written or markInitialized addresses are not flagged
+    bus.write(0xC501, 0x77);
+    _ = bus.read(0xC501);
+    bus.markInitialized(0xFF90, 4);
+    _ = bus.read(0xFF92);
+    try expectEqual(@as(usize, 1), bus.uninit_count);
+
+    // Uninitialized HRAM read is recorded
+    _ = bus.read(0xFF95);
+    try expectEqual(@as(usize, 2), bus.uninit_count);
+    try expectEqual(@as(u16, 0xFF95), bus.uninit_reads[1].addr);
+}
+
+test "Bus big-endian 16-bit helpers" {
+    const rom = testRom(2);
+    var bus = gb.Bus.init(&rom);
+
+    bus.writeU16BE(0xC200, 0x1234);
+    try expectEqual(@as(u8, 0x12), bus.readByteDirect(0xC200));
+    try expectEqual(@as(u8, 0x34), bus.readByteDirect(0xC201));
+    try expectEqual(@as(u16, 0x1234), bus.readU16BE(0xC200));
+
+    bus.writeSliceDirect(0xC300, &.{ 0xDE, 0xAD, 0xBE, 0xEF });
+    try expectEqual(@as(u16, 0xDEAD), bus.readU16BE(0xC300));
+    try expectEqual(@as(u16, 0xBEEF), bus.readU16BE(0xC302));
+}
+
+test "Link master-slave serial transfer" {
+    var rom = testRom(2);
+    // Shared serial ISR at 0x0058: LDH A, (0x01) [rSB]; LD (0xC000), A; RETI
+    const isr = [_]u8{ 0xF0, 0x01, 0xEA, 0x00, 0xC0, 0xD9 };
+    @memcpy(rom[0x0058 .. 0x0058 + isr.len], &isr);
+    // Program at 0x0100: EI; HALT; NOP (trap at 0x0102 after serial ISR returns)
+    rom[0x0100] = 0xFB; // EI
+    rom[0x0101] = 0x76; // HALT
+    rom[0x0102] = 0x00; // NOP
+
+    var link = gb.Link.init(&rom);
+    // Master (gb1) sends 0xA5 with SC=0x81; slave (gb2) sends 0x5A with SC=0x80
+    link.gb1.cpu.pc = 0x0100;
+    link.gb1.cpu.sp = 0xD000;
+    link.gb1.bus.write(0xFFFF, gb.cpu.INT_SERIAL);
+    link.gb1.bus.write(0xFF00 + gb.IO.SB, 0xA5);
+    link.gb1.bus.write(0xFF00 + gb.IO.SC, 0x81);
+    link.gb1.bus.addTrap(gb.Trap.ANY_BANK, 0x0102, 1);
+
+    link.gb2.cpu.pc = 0x0100;
+    link.gb2.cpu.sp = 0xD000;
+    link.gb2.bus.write(0xFFFF, gb.cpu.INT_SERIAL);
+    link.gb2.bus.write(0xFF00 + gb.IO.SB, 0x5A);
+    link.gb2.bus.write(0xFF00 + gb.IO.SC, 0x80);
+    link.gb2.bus.addTrap(gb.Trap.ANY_BANK, 0x0102, 2);
+
+    var done1 = false;
+    var done2 = false;
+    var steps: usize = 0;
+    while (!done1 or !done2) : (steps += 1) {
+        try expect(steps < 10_000);
+        if (link.stepOne(done1, done2)) |ev| {
+            if (ev.console == .gb1 and ev.trap == 1) done1 = true;
+            if (ev.console == .gb2 and ev.trap == 2) done2 = true;
+        }
+    }
+
+    try expectEqual(@as(u8, 0x5A), link.gb1.bus.readByteDirect(0xC000));
+    try expectEqual(@as(u8, 0xA5), link.gb2.bus.readByteDirect(0xC000));
+    try expectEqual(@as(u8, 0x01), link.gb1.bus.readByteDirect(0xFF00 + gb.IO.SC));
+    try expectEqual(@as(u8, 0x00), link.gb2.bus.readByteDirect(0xFF00 + gb.IO.SC));
+    try expect(link.gb1.cycles >= gb.link.SERIAL_TRANSFER_CYCLES);
+}
+
+test "Link master disconnected slave" {
+    const rom = testRom(2);
+    var link = gb.Link.init(&rom);
+
+    link.gb1.bus.write(0xFF00 + gb.IO.SB, 0x33);
+    link.gb1.bus.write(0xFF00 + gb.IO.SC, 0x81);
+    link.tickSerial(false, false);
+    try expect(link.serial_pending);
+
+    link.gb1.cycles = gb.link.SERIAL_TRANSFER_CYCLES;
+    link.gb2.cycles = gb.link.SERIAL_TRANSFER_CYCLES;
+    link.tickSerial(false, false);
+
+    try expect(!link.serial_pending);
+    try expectEqual(@as(u8, 0xFF), link.gb1.bus.io[gb.IO.SB]);
+    try expect((link.gb1.bus.io[gb.IO.IF] & gb.cpu.INT_SERIAL) != 0);
+    try expect((link.gb2.bus.io[gb.IO.IF] & gb.cpu.INT_SERIAL) == 0);
+}
+
+test "Link paused console scheduling" {
+    var rom = testRom(2);
+    rom[0x0100] = 0x00; // NOP
+    rom[0x0101] = 0x00; // NOP
+
+    var link = gb.Link.init(&rom);
+    link.gb1.cpu.pc = 0x0100;
+    link.gb2.cpu.pc = 0x0100;
+    link.gb1.bus.write(0xFF00 + gb.IO.SB, 0x11);
+    link.gb1.bus.write(0xFF00 + gb.IO.SC, 0x81);
+    link.gb2.bus.write(0xFF00 + gb.IO.SB, 0x22);
+    link.gb2.bus.write(0xFF00 + gb.IO.SC, 0x80);
+
+    // Start transfer at cycle 0, then pause gb1; stepping gb2 lets it reach cycle 1024 and finish
+    link.tickSerial(false, false);
+    try expect(link.serial_pending);
+    link.gb2.cycles = gb.link.SERIAL_TRANSFER_CYCLES - 1;
+    _ = link.stepOne(true, false);
+
+    try expectEqual(@as(u16, 0x0100), link.gb1.cpu.pc);
+    try expectEqual(@as(u16, 0x0101), link.gb2.cpu.pc);
+    try expectEqual(@as(u8, 0x22), link.gb1.bus.io[gb.IO.SB]);
+    try expectEqual(@as(u8, 0x11), link.gb2.bus.io[gb.IO.SB]);
+}
+
+test "Sym RGBDS parser" {
+    const sample =
+        "; File generated by rgblink\r\n" ++
+        "00:0100 Start\r\n" ++
+        "0f:4000 InitOpponent\r\n" ++
+        "0f:4123 MainInBattleLoop ; trailing comment\r\n" ++
+        "00:d057 wBattleMon\r\n" ++
+        "00:ffaa hSerialConnectionStatus\r\n";
+    var syms = try gb.Sym.parse(std.testing.allocator, sample);
+    defer syms.deinit(std.testing.allocator);
+
+    const init_opp = try syms.require("InitOpponent");
+    try expectEqual(@as(u8, 0x0F), init_opp.bank);
+    try expectEqual(@as(u16, 0x4000), init_opp.addr);
+    try expectEqual(@as(u16, 0xD057), try syms.requireAddr("wBattleMon"));
+    try expectEqual(@as(u16, 0xFFAA), try syms.requireAddr("hSerialConnectionStatus"));
+    try expectEqual(@as(?gb.sym.Location, null), syms.get("DoesNotExist"));
+    try expectError(error.MissingSymbol, syms.require("DoesNotExist"));
+
+    try expectEqualStrings("MainInBattleLoop", syms.nearest(0x0F, 0x4150).?.name);
+    try expectEqualStrings("Start", syms.nearest(0x0F, 0x0150).?.name);
+    try expectEqual(@as(?gb.sym.Entry, null), syms.nearest(0x02, 0x4150));
+}
+
+const SingleStepState = struct {
+    pc: u16,
+    sp: u16,
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    e: u8,
+    f: u8,
+    h: u8,
+    l: u8,
+    ime: u8,
+    ie: ?u8 = null,
+    ei: ?u8 = null,
+    ram: []const [2]u16,
+};
+
+const SingleStepCase = struct {
+    name: []const u8,
+    initial: SingleStepState,
+    final: SingleStepState,
+    cycles: std.json.Value,
+};
+
+test "SingleStepTests/sm83" {
+    if (!build_options.sm83) return error.SkipZigTest;
+
+    const io = std.testing.io;
+    const alloc = std.testing.allocator;
+    const cwd = std.Io.Dir.cwd();
+
+    var dir = try cwd.openDir(io, ".cache/sm83/v1", .{ .iterate = true });
+    defer dir.close(io);
+
+    var bus = try alloc.create(FlatBus);
+    defer alloc.destroy(bus);
+
+    var files: usize = 0;
+    var cases: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
+
+        const file = try dir.openFile(io, entry.name, .{});
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var reader = file.reader(io, &buf);
+        const bytes = try reader.interface.allocRemaining(alloc, .unlimited);
+        defer alloc.free(bytes);
+
+        const parsed = try std.json.parseFromSlice(
+            []SingleStepCase,
+            alloc,
+            bytes,
+            .{ .ignore_unknown_fields = true },
+        );
+        defer parsed.deinit();
+
+        const is_halt_or_stop =
+            std.mem.eql(u8, entry.name, "10.json") or std.mem.eql(u8, entry.name, "76.json");
+
+        for (parsed.value) |tc| {
+            for (tc.initial.ram) |pair| bus.ram[pair[0]] = @truncate(pair[1]);
+
+            var cpu: gb.Cpu = .{
+                .pc = tc.initial.pc,
+                .sp = tc.initial.sp,
+                .a = tc.initial.a,
+                .b = tc.initial.b,
+                .c = tc.initial.c,
+                .d = tc.initial.d,
+                .e = tc.initial.e,
+                .f = tc.initial.f,
+                .h = tc.initial.h,
+                .l = tc.initial.l,
+                .ime = tc.initial.ime != 0,
+            };
+
+            const m_cycles = cpu.stepInstruction(bus);
+
+            if (cpu.pc != tc.final.pc or cpu.sp != tc.final.sp or
+                cpu.a != tc.final.a or cpu.b != tc.final.b or
+                cpu.c != tc.final.c or cpu.d != tc.final.d or
+                cpu.e != tc.final.e or cpu.f != tc.final.f or
+                cpu.h != tc.final.h or cpu.l != tc.final.l or
+                @intFromBool(cpu.ime) != tc.final.ime)
+            {
+                std.debug.print(
+                    "FAIL {s} ({s}): PC={x:0>4} SP={x:0>4} AF={x:0>4} BC={x:0>4} DE={x:0>4} " ++
+                        "HL={x:0>4} IME={}\n",
+                    .{
+                        entry.name, tc.name,
+                        cpu.pc,     cpu.sp,
+                        cpu.af(),   cpu.bc(),
+                        cpu.de(),   cpu.hl(),
+                        cpu.ime,
+                    },
+                );
+                return error.TestExpectedEqual;
+            }
+            if (!is_halt_or_stop) {
+                try expectEqual(@as(usize, m_cycles), tc.cycles.array.items.len);
+            }
+            for (tc.final.ram) |pair| {
+                const got = bus.ram[pair[0]];
+                const exp: u8 = @truncate(pair[1]);
+                if (got != exp) {
+                    std.debug.print(
+                        "FAIL RAM {s} ({s}) at {x:0>4}: got {x:0>2} exp {x:0>2}\n",
+                        .{ entry.name, tc.name, pair[0], got, exp },
+                    );
+                    return error.TestExpectedEqual;
+                }
+            }
+            cases += 1;
+        }
+        files += 1;
+    }
+
+    try expect(files >= 500);
+    try expect(cases >= 500_000);
+}

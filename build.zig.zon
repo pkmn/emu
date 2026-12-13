@@ -1,0 +1,13 @@
+.{
+    .name = .emu,
+    .version = "0.1.0-dev",
+    .fingerprint = 0x4161408001ed3b4d,
+    .minimum_zig_version = "0.18.0-dev.1708+99ab0934a",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "LICENSE",
+        "README.md",
+        "src",
+    },
+}

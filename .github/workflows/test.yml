@@ -1,0 +1,44 @@
+name: Test
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+  workflow_call:
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{matrix.os}}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.18.0-dev.1708+99ab0934a
+      - run: zig build test
+      - run: zig build test -Doptimize=ReleaseFast
+      - uses: scheibo/ziglint@main
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - run: make lint
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+
+  sm83:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.18.0-dev.1708+99ab0934a
+      - uses: actions/cache@v4
+        with:
+          path: .cache/sm83
+          key: sm83-${{ hashFiles('Makefile') }}
+      - run: make test-sm83

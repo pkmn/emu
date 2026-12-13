@@ -1,0 +1,12 @@
+# Mac
+.DS_Store
+Thumbs.db
+.vscode
+
+# Zig
+.zig-cache/
+zig-cache/
+zig-out/
+
+# Project
+.cache/
