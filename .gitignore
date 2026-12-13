@@ -7,6 +7,4 @@ Thumbs.db
 .zig-cache/
 zig-cache/
 zig-out/
-
-# Project
-.cache/
+zig-pkg/

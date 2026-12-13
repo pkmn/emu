@@ -3,16 +3,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-
-    const sm83 = b.option(
-        bool,
-        "sm83",
-        "Run SingleStepTests/sm83 hardware vector tests (requires .cache/sm83)",
-    ) orelse false;
     const test_filter = b.option([]const u8, "test-filter", "Skip tests that do not match filter");
-
-    const test_options = b.addOptions();
-    test_options.addOption(bool, "sm83", sm83);
 
     _ = b.addModule("emu", .{
         .root_source_file = b.path("src/emu.zig"),
@@ -24,13 +15,28 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .single_threaded = true,
-            .imports = &.{
-                .{ .name = "build_options", .module = test_options.createModule() },
-            },
         }),
         .filters = if (test_filter) |f| &.{f} else &.{},
     });
+    b.step("test", "Run emulator unit tests").dependOn(&b.addRunArtifact(tests).step);
 
-    const run_tests = b.addRunArtifact(tests);
-    b.step("test", "Run emulator tests").dependOn(&run_tests.step);
+    const sm83_step = b.step("test-sm83", "Run SingleStepTests/sm83 hardware vector tests");
+    if (b.dependencyStep(sm83_step, "sm83", .{})) |sm83| {
+        const sm83_options = b.addOptions();
+        sm83_options.addOptionPathUntracked("dir", sm83.path("v1"));
+
+        const sm83_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/gb/sm83_test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .single_threaded = true,
+                .imports = &.{
+                    .{ .name = "build_options", .module = sm83_options.createModule() },
+                },
+            }),
+            .filters = if (test_filter) |f| &.{f} else &.{},
+        });
+        sm83_step.dependOn(&b.addRunArtifact(sm83_tests).step);
+    }
 }

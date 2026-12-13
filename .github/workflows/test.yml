@@ -39,6 +39,6 @@ jobs:
           version: 0.18.0-dev.1708+99ab0934a
       - uses: actions/cache@v4
         with:
-          path: .cache/sm83
-          key: sm83-${{ hashFiles('Makefile') }}
-      - run: make test-sm83
+          path: ~/.cache/zig/p
+          key: zig-pkg-${{ hashFiles('build.zig.zon') }}
+      - run: zig build --summary all -Doptimize=ReleaseFast test-sm83
