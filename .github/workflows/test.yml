@@ -41,4 +41,4 @@ jobs:
         with:
           path: ~/.cache/zig/p
           key: zig-pkg-${{ hashFiles('build.zig.zon') }}
-      - run: zig build --summary all -Doptimize=ReleaseFast test-sm83
+      - run: zig build --summary all -Doptimize=ReleaseFast sm83

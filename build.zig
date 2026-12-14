@@ -20,14 +20,14 @@ pub fn build(b: *std.Build) void {
     });
     b.step("test", "Run emulator unit tests").dependOn(&b.addRunArtifact(tests).step);
 
-    const sm83_step = b.step("test-sm83", "Run SingleStepTests/sm83 hardware vector tests");
+    const sm83_step = b.step("sm83", "Run SingleStepTests/sm83 hardware vector tests");
     if (b.dependencyStep(sm83_step, "sm83", .{})) |sm83| {
         const sm83_options = b.addOptions();
         sm83_options.addOptionPathUntracked("dir", sm83.path("v1"));
 
         const sm83_tests = b.addTest(.{
             .root_module = b.createModule(.{
-                .root_source_file = b.path("src/gb/sm83_test.zig"),
+                .root_source_file = b.path("src/gb/sm83.zig"),
                 .target = target,
                 .optimize = optimize,
                 .single_threaded = true,

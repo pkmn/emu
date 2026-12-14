@@ -6,9 +6,9 @@ test:
 	zig build --summary all test
 	zig build --summary all -Doptimize=ReleaseFast test
 
-.PHONY: test-sm83
-test-sm83:
-	zig build --summary all -Doptimize=ReleaseFast test-sm83
+.PHONY: sm83
+sm83:
+	zig build --summary all -Doptimize=ReleaseFast sm83
 
 .PHONY: lint
 lint:

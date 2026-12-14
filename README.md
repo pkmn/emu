@@ -55,7 +55,7 @@ while (link.stepOne(false, false)) |ev| {
 make test
 
 # Run all 500,000+ SingleStepTests/sm83 hardware vectors (fetched lazily by Zig)
-zig build -Doptimize=ReleaseFast test-sm83
+zig build -Doptimize=ReleaseFast sm83
 
 # Check formatting and ziglint
 make lint
