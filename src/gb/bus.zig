@@ -36,19 +36,27 @@ pub const Trap = struct {
     pub const ANY_BANK: u8 = 0xFF;
 };
 
-pub const MAX_TRAPS = 64;
+pub const MAX_TRAPS = 96;
+const TRAP_HASH_SIZE = 256;
+const TRAP_HASH_MASK = TRAP_HASH_SIZE - 1;
 /// Illegal SM83 opcode patched into `TrapTable.patched_rom` at registered trap addresses so
 /// `Machine.runFastSlice` triggers traps with zero per-instruction bitset overhead.
 pub const TRAP_OPCODE: u8 = 0xD3;
 
-/// Shared, read-only patched ROM + trap lookup table built once at startup (zero per-console
-/// trap storage and zero per-instruction trap-bitset lookups in `Machine.runFastSlice`).
-/// Data reads (`Bus.read`, `peek`, DMA, operand fetches) continue reading `raw_rom` unmodified.
+/// Shared, read-only patched ROM + O(1) hash trap lookup table built once at startup (zero
+/// per-console trap storage and zero per-instruction trap-bitset lookups in
+/// `Machine.runFastSlice`). Data reads (`Bus.read`, `peek`, DMA, operand fetches) continue
+/// reading `raw_rom` unmodified.
 pub const TrapTable = struct {
     raw_rom: []const u8,
     patched_rom: []u8,
     traps: [MAX_TRAPS]Trap = undefined,
+    slots: [TRAP_HASH_SIZE]Trap = undefined,
     len: usize = 0,
+
+    inline fn hash(pc: u16) usize {
+        return (@as(usize, pc) ^ (@as(usize, pc) >> 5)) & TRAP_HASH_MASK;
+    }
 
     pub fn init(self: *TrapTable, raw_rom: []const u8, patched_buf: []u8) void {
         assert(raw_rom.len >= 0x8000 and (raw_rom.len % 0x4000) == 0);
@@ -61,10 +69,12 @@ pub const TrapTable = struct {
         self.raw_rom = raw_rom;
         self.patched_rom = patched_buf;
         self.len = 0;
+        for (&self.slots) |*s| s.* = .{ .bank = 0, .addr = 0, .id = 0 };
     }
 
     pub fn addTrap(self: *TrapTable, bank: u8, addr: u16, id: u16) void {
         assert(addr < 0x8000);
+        assert(id != 0);
         assert(self.len < MAX_TRAPS);
         const stored_bank: u8 = if (addr < 0x4000) blk: {
             assert(bank == Trap.ANY_BANK or bank == 0);
@@ -79,17 +89,25 @@ pub const TrapTable = struct {
             @as(usize, stored_bank) * 0x4000 + (addr - 0x4000);
         assert(off < self.raw_rom.len);
         assert(self.patched_rom[off] != TRAP_OPCODE);
-        self.traps[self.len] = .{ .bank = stored_bank, .addr = addr, .id = id };
+        const entry: Trap = .{ .bank = stored_bank, .addr = addr, .id = id };
+        self.traps[self.len] = entry;
         self.len += 1;
+        var slot = hash(addr);
+        while (self.slots[slot].id != 0) : (slot = (slot + 1) & TRAP_HASH_MASK) {}
+        self.slots[slot] = entry;
         self.patched_rom[off] = TRAP_OPCODE;
     }
 
     pub fn lookup(self: *const TrapTable, bank: u8, pc: u16) ?u16 {
         @branchHint(.cold);
-        for (self.traps[0..self.len]) |t| {
+        var slot = hash(pc);
+        for (0..TRAP_HASH_SIZE) |_| {
+            const t = self.slots[slot];
+            if (t.id == 0) return null;
             if (t.addr == pc and (t.bank == Trap.ANY_BANK or t.bank == bank)) {
                 return t.id;
             }
+            slot = (slot + 1) & TRAP_HASH_MASK;
         }
         return null;
     }
@@ -316,7 +334,7 @@ pub const Bus = struct {
         }
     }
 
-    pub fn readByteDirect(self: *const Bus, addr: u16) u8 {
+    pub inline fn readByteDirect(self: *const Bus, addr: u16) u8 {
         return switch (addr) {
             0x0000...0x3FFF => self.rom_ptr[addr],
             0x4000...0x7FFF => self.rom_bank_ptr[addr - 0x4000],
@@ -332,13 +350,13 @@ pub const Bus = struct {
         };
     }
 
-    pub fn readRomBank(self: *const Bus, bank: u8, addr: u16) u8 {
+    pub inline fn readRomBank(self: *const Bus, bank: u8, addr: u16) u8 {
         if (addr < 0x4000) return self.rom_ptr[addr];
         assert(addr < 0x8000);
         return self.rom_ptr[@as(usize, bank & self.rom_bank_mask) * 0x4000 + (addr - 0x4000)];
     }
 
-    pub fn readU16BE(self: *const Bus, addr: u16) u16 {
+    pub inline fn readU16BE(self: *const Bus, addr: u16) u16 {
         const hi: u16 = self.readByteDirect(addr);
         const lo: u16 = self.readByteDirect(addr + 1);
         return (hi << 8) | lo;
