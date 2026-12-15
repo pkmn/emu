@@ -102,20 +102,30 @@ pub const Cpu = struct {
     /// Executes a single SM83 instruction (not servicing external interrupts first).
     /// Returns M-cycles consumed.
     pub fn stepInstruction(self: *Cpu, bus: anytype) u8 {
-        if (self.halted) return 1;
+        @setEvalBranchQuota(10_000);
+        if (self.halted) {
+            @branchHint(.unlikely);
+            return 1;
+        }
 
         const enable_ime = self.ime_delay;
         self.ime_delay = false;
 
         const op = self.fetch8(bus);
         if (self.halt_bug) {
+            @branchHint(.unlikely);
             self.pc -%= 1;
             self.halt_bug = false;
         }
 
-        const cycles = self.exec(bus, op);
+        const cycles = switch (op) {
+            inline 0x00...0xFF => |opc| self.execComptime(bus, opc),
+        };
 
-        if (enable_ime) self.ime = true;
+        if (enable_ime) {
+            @branchHint(.unlikely);
+            self.ime = true;
+        }
         return cycles;
     }
 
@@ -143,7 +153,8 @@ pub const Cpu = struct {
     }
 
     inline fn fetch8(self: *Cpu, bus: anytype) u8 {
-        const val = bus.read(self.pc);
+        const BusT = @TypeOf(bus.*);
+        const val = if (@hasDecl(BusT, "fetch")) bus.fetch(self.pc) else bus.read(self.pc);
         self.pc +%= 1;
         return val;
     }
@@ -180,7 +191,33 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn cond(self: Cpu, cc: u2) bool {
+    inline fn readR8Comptime(self: Cpu, bus: anytype, comptime idx: u3) u8 {
+        return switch (idx) {
+            0 => self.b,
+            1 => self.c,
+            2 => self.d,
+            3 => self.e,
+            4 => self.h,
+            5 => self.l,
+            6 => bus.read(self.hl()),
+            7 => self.a,
+        };
+    }
+
+    inline fn writeR8Comptime(self: *Cpu, bus: anytype, comptime idx: u3, val: u8) void {
+        switch (idx) {
+            0 => self.b = val,
+            1 => self.c = val,
+            2 => self.d = val,
+            3 => self.e = val,
+            4 => self.h = val,
+            5 => self.l = val,
+            6 => bus.write(self.hl(), val),
+            7 => self.a = val,
+        }
+    }
+
+    inline fn condComptime(self: Cpu, comptime cc: u2) bool {
         return switch (cc) {
             0 => !self.flagZ(),
             1 => self.flagZ(),
@@ -189,32 +226,48 @@ pub const Cpu = struct {
         };
     }
 
-    fn exec(self: *Cpu, bus: anytype, op: u8) u8 {
-        // 0x40..0x7F: LD r8, r8 (with 0x76 = HALT)
-        if (op >= 0x40 and op <= 0x7F) {
-            if (op == 0x76) {
+    /// Returns true if `op` can write to memory (and thus potentially trigger I/O side effects).
+    pub fn mayWriteMemory(comptime op: u8) bool {
+        return switch (op) {
+            0x02, 0x08, 0x12, 0x22, 0x32, 0x34, 0x35, 0x36 => true,
+            0x70...0x75, 0x77 => true,
+            0xC4, 0xC5, 0xC7, 0xCB, 0xCC, 0xCD, 0xCF => true,
+            0xD4, 0xD5, 0xD7, 0xDC, 0xDF => true,
+            0xE0, 0xE2, 0xE5, 0xE7, 0xEA, 0xEF => true,
+            0xF5, 0xF7, 0xFF => true,
+            else => false,
+        };
+    }
+
+    /// Executes a comptime-known SM83 opcode without runtime operand-register switches.
+    pub inline fn execComptime(self: *Cpu, bus: anytype, comptime op: u8) u8 {
+        return switch (op) {
+            // HALT
+            0x76 => blk: {
                 if (!self.ime and (bus.read(0xFFFF) & bus.read(0xFF0F) & 0x1F) != 0) {
                     self.halt_bug = true;
                 } else {
                     self.halted = true;
                 }
-                return 1;
-            }
-            const dst: u3 = @truncate(op >> 3);
-            const src: u3 = @truncate(op);
-            self.writeR8(bus, dst, self.readR8(bus, src));
-            return if (dst == 6 or src == 6) 2 else 1;
-        }
+                break :blk 1;
+            },
 
-        // 0x80..0xBF: ALU A, r8
-        if (op >= 0x80 and op <= 0xBF) {
-            const src: u3 = @truncate(op);
-            const val = self.readR8(bus, src);
-            self.alu(@truncate(op >> 3), val);
-            return if (src == 6) 2 else 1;
-        }
+            // LD r8, r8
+            0x40...0x75, 0x77...0x7F => blk: {
+                const dst: u3 = @truncate(op >> 3);
+                const src: u3 = @truncate(op);
+                self.writeR8Comptime(bus, dst, self.readR8Comptime(bus, src));
+                break :blk if (dst == 6 or src == 6) 2 else 1;
+            },
 
-        return switch (op) {
+            // ALU A, r8
+            0x80...0xBF => blk: {
+                const src: u3 = @truncate(op);
+                const val = self.readR8Comptime(bus, src);
+                self.aluComptime(@truncate(op >> 3), val);
+                break :blk if (src == 6) 2 else 1;
+            },
+
             // NOP
             0x00 => 1,
 
@@ -319,16 +372,16 @@ pub const Cpu = struct {
             // INC r8
             0x04, 0x0C, 0x14, 0x1C, 0x24, 0x2C, 0x34, 0x3C => blk: {
                 const r: u3 = @truncate(op >> 3);
-                const val = self.readR8(bus, r);
-                self.writeR8(bus, r, self.inc8(val));
+                const val = self.readR8Comptime(bus, r);
+                self.writeR8Comptime(bus, r, self.inc8(val));
                 break :blk if (r == 6) 3 else 1;
             },
 
             // DEC r8
             0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D => blk: {
                 const r: u3 = @truncate(op >> 3);
-                const val = self.readR8(bus, r);
-                self.writeR8(bus, r, self.dec8(val));
+                const val = self.readR8Comptime(bus, r);
+                self.writeR8Comptime(bus, r, self.dec8(val));
                 break :blk if (r == 6) 3 else 1;
             },
 
@@ -336,7 +389,7 @@ pub const Cpu = struct {
             0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E, 0x36, 0x3E => blk: {
                 const r: u3 = @truncate(op >> 3);
                 const val = self.fetch8(bus);
-                self.writeR8(bus, r, val);
+                self.writeR8Comptime(bus, r, val);
                 break :blk if (r == 6) 3 else 2;
             },
 
@@ -407,7 +460,7 @@ pub const Cpu = struct {
             // JR cc, e8
             0x20, 0x28, 0x30, 0x38 => blk: {
                 const off: i8 = @bitCast(self.fetch8(bus));
-                if (self.cond(@truncate((op - 0x20) >> 3))) {
+                if (self.condComptime(@truncate((op - 0x20) >> 3))) {
                     self.pc +%= @bitCast(@as(i16, off));
                     break :blk 3;
                 }
@@ -441,7 +494,7 @@ pub const Cpu = struct {
 
             // RET cc
             0xC0, 0xC8, 0xD0, 0xD8 => blk: {
-                if (self.cond(@truncate((op - 0xC0) >> 3))) {
+                if (self.condComptime(@truncate((op - 0xC0) >> 3))) {
                     self.pc = self.pop16(bus);
                     break :blk 5;
                 }
@@ -487,7 +540,7 @@ pub const Cpu = struct {
             // JP cc, a16
             0xC2, 0xCA, 0xD2, 0xDA => blk: {
                 const addr = self.fetch16(bus);
-                if (self.cond(@truncate((op - 0xC2) >> 3))) {
+                if (self.condComptime(@truncate((op - 0xC2) >> 3))) {
                     self.pc = addr;
                     break :blk 4;
                 }
@@ -503,7 +556,7 @@ pub const Cpu = struct {
             // CALL cc, a16
             0xC4, 0xCC, 0xD4, 0xDC => blk: {
                 const addr = self.fetch16(bus);
-                if (self.cond(@truncate((op - 0xC4) >> 3))) {
+                if (self.condComptime(@truncate((op - 0xC4) >> 3))) {
                     self.push16(bus, self.pc);
                     self.pc = addr;
                     break :blk 6;
@@ -522,7 +575,7 @@ pub const Cpu = struct {
             // ALU A, d8
             0xC6, 0xCE, 0xD6, 0xDE, 0xE6, 0xEE, 0xF6, 0xFE => blk: {
                 const val = self.fetch8(bus);
-                self.alu(@truncate((op - 0xC6) >> 3), val);
+                self.aluComptime(@truncate((op - 0xC6) >> 3), val);
                 break :blk 2;
             },
 
@@ -619,13 +672,10 @@ pub const Cpu = struct {
 
             // Illegal / undefined SM83 opcodes
             0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD => unreachable,
-
-            // Covered by ranges above
-            0x40...0xBF => unreachable,
         };
     }
 
-    fn execCB(self: *Cpu, bus: anytype, op: u8) u8 {
+    inline fn execCB(self: *Cpu, bus: anytype, op: u8) u8 {
         const reg: u3 = @truncate(op);
         const val = self.readR8(bus, reg);
         const group: u2 = @truncate(op >> 6);
@@ -714,7 +764,7 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn alu(self: *Cpu, op: u3, val: u8) void {
+    inline fn aluComptime(self: *Cpu, comptime op: u3, val: u8) void {
         switch (op) {
             // ADD
             0 => {

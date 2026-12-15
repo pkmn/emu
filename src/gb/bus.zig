@@ -78,12 +78,14 @@ pub const Bus = struct {
     // Serial transfer trigger state (observed by link.zig).
     serial_transfer: bool,
     serial_internal_clock: bool,
+    // Set by slow I/O writes (SC master start, pending IE/IF) to break out of fast runSlice loop.
+    io_event: bool,
     // Optional uninitialized WRAM/HRAM read tracker for harness bringup.
     track_uninit: bool,
-    div_counter: u16,
-    ly_cycle: u16,
     trace_pc: u16,
     trap_len: usize,
+    m_cycles: u64,
+    div_reset_cycle: u64,
 
     io: [0x80]u8,
     hram: [0x7F]u8,
@@ -130,10 +132,11 @@ pub const Bus = struct {
         self.joypad = 0xFF;
         self.serial_transfer = false;
         self.serial_internal_clock = false;
+        self.io_event = false;
         self.track_uninit = false;
-        self.div_counter = 0;
-        self.ly_cycle = 0;
         self.trace_pc = 0;
+        self.m_cycles = 0;
+        self.div_reset_cycle = 0;
         self.uninit_count = 0;
 
         @memset(&self.io, 0);
@@ -166,6 +169,10 @@ pub const Bus = struct {
         self.traps[self.trap_len] = .{ .bank = bank, .addr = addr, .id = id };
         self.trap_len += 1;
         bitSet(&self.trap_bits, addr);
+    }
+
+    pub inline fn hasTrapBit(self: *const Bus, pc: u16) bool {
+        return bitTest(&self.trap_bits, pc);
     }
 
     pub inline fn lookupTrap(self: *const Bus, pc: u16) ?u16 {
@@ -253,23 +260,52 @@ pub const Bus = struct {
         self.writeByteDirect(addr + 1, @truncate(val));
     }
 
-    pub fn tick(self: *Bus, m_cycles: u8) void {
-        const t_cycles: u16 = @as(u16, m_cycles) * 4;
-        self.div_counter +%= t_cycles;
-        self.io[IO.DIV] = @truncate(self.div_counter >> 8);
-        // Advance LY slowly so any spinloop waiting on LY == 144 or LY != 144 progresses.
-        self.ly_cycle +%= t_cycles;
-        if (self.ly_cycle >= 456) {
-            self.ly_cycle -= 456;
-            const next_ly = self.io[IO.LY] + 1;
-            const wrapped = if (next_ly >= 154) @as(u8, 0) else next_ly;
-            self.io[IO.LY] = wrapped;
-            if (wrapped == 144 and self.vblank_irq) self.io[IO.IF] |= cpu.INT_VBLANK;
+    pub inline fn advanceCycles(self: *Bus, m_cycles: u64) void {
+        const prev = self.m_cycles;
+        const next = prev + m_cycles;
+        self.m_cycles = next;
+        if (self.vblank_irq) {
+            @branchHint(.unlikely);
+            @call(.never_inline, checkVBlankIrq, .{ self, prev, next });
         }
     }
 
-    pub fn requestInterrupt(self: *Bus, mask: u8) void {
+    fn checkVBlankIrq(self: *Bus, prev: u64, next: u64) void {
+        @branchHint(.cold);
+        const prev_lines = prev / 114;
+        const next_lines = next / 114;
+        if (next_lines > prev_lines) {
+            // Check whether any crossed scanline landed on LY == 144 (initial LY is 144).
+            var line = prev_lines + 1;
+            while (line <= next_lines) : (line += 1) {
+                if ((144 + line) % 154 == 144) {
+                    self.io[IO.IF] |= cpu.INT_VBLANK;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub inline fn currentLy(self: *const Bus) u8 {
+        return @intCast((144 + (self.m_cycles / 114)) % 154);
+    }
+
+    pub fn tick(self: *Bus, m_cycles: u8) void {
+        self.advanceCycles(m_cycles);
+    }
+
+    pub inline fn requestInterrupt(self: *Bus, mask: u8) void {
         self.io[IO.IF] |= mask;
+    }
+
+    /// Fast instruction/operand fetch from ROM (falls back to `readSlow` for RAM/HRAM execution).
+    pub inline fn fetch(self: *Bus, pc: u16) u8 {
+        if (pc < 0x8000) {
+            return if (pc < 0x4000) self.rom_ptr[pc] else self.rom_bank_ptr[pc - 0x4000];
+        } else {
+            @branchHint(.cold);
+            return @call(.never_inline, readSlow, .{ self, pc });
+        }
     }
 
     /// Side-effect-free read (does not record uninitialized reads).
@@ -295,10 +331,68 @@ pub const Bus = struct {
         };
     }
 
-    pub fn read(self: *Bus, addr: u16) u8 {
+    /// Zero-cost bus view used inside `Machine.runFastSlice` where `track_uninit` is known false
+    /// at comptime, eliminating per-access uninit checks from all 256 specialized opcode handlers.
+    pub const FastView = struct {
+        b: *Bus,
+
+        pub inline fn fetch(self: FastView, pc: u16) u8 {
+            if (pc < 0x8000) {
+                return if (pc < 0x4000) self.b.rom_ptr[pc] else self.b.rom_bank_ptr[pc - 0x4000];
+            } else {
+                @branchHint(.cold);
+                return @call(.never_inline, readSlow, .{ self.b, pc });
+            }
+        }
+
+        pub inline fn read(self: FastView, addr: u16) u8 {
+            return switch (@as(u3, @truncate(addr >> 13))) {
+                0, 1 => self.b.rom_ptr[addr],
+                2, 3 => self.b.rom_bank_ptr[addr & 0x3FFF],
+                4 => self.b.vram[addr & 0x1FFF],
+                6 => self.b.wram[addr & 0x1FFF],
+                7 => if (addr >= 0xFF80 and addr < 0xFFFF)
+                    self.b.hram[addr - 0xFF80]
+                else
+                    @call(.never_inline, readSlow, .{ self.b, addr }),
+                5 => @call(.never_inline, readSlow, .{ self.b, addr }),
+            };
+        }
+
+        pub inline fn write(self: FastView, addr: u16, val: u8) void {
+            switch (@as(u3, @truncate(addr >> 13))) {
+                6 => self.b.wram[addr & 0x1FFF] = val,
+                4 => self.b.vram[addr & 0x1FFF] = val,
+                7 => if (addr >= 0xFF80 and addr < 0xFFFF) {
+                    self.b.hram[addr - 0xFF80] = val;
+                } else {
+                    @call(.never_inline, writeSlow, .{ self.b, addr, val });
+                },
+                0, 1, 2, 3, 5 => @call(.never_inline, writeSlow, .{ self.b, addr, val }),
+            }
+        }
+    };
+
+    pub inline fn read(self: *Bus, addr: u16) u8 {
+        return switch (@as(u3, @truncate(addr >> 13))) {
+            0, 1 => self.rom_ptr[addr],
+            2, 3 => self.rom_bank_ptr[addr & 0x3FFF],
+            4 => self.vram[addr & 0x1FFF],
+            6 => if (!self.track_uninit)
+                self.wram[addr & 0x1FFF]
+            else
+                @call(.never_inline, readSlow, .{ self, addr }),
+            7 => if (addr >= 0xFF80 and addr < 0xFFFF and !self.track_uninit)
+                self.hram[addr - 0xFF80]
+            else
+                @call(.never_inline, readSlow, .{ self, addr }),
+            5 => @call(.never_inline, readSlow, .{ self, addr }),
+        };
+    }
+
+    pub fn readSlow(self: *Bus, addr: u16) u8 {
+        @branchHint(.cold);
         return switch (addr) {
-            0x0000...0x3FFF => self.rom_ptr[addr],
-            0x4000...0x7FFF => self.rom_bank_ptr[addr - 0x4000],
             0x8000...0x9FFF => self.vram[addr - 0x8000],
             0xA000...0xBFFF => if (self.ram_enabled)
                 if (self.ram_bank <= 3)
@@ -309,18 +403,12 @@ pub const Bus = struct {
                 0xFF,
             0xC000...0xDFFF => blk: {
                 const idx = addr - 0xC000;
-                if (self.track_uninit) {
-                    @branchHint(.unlikely);
-                    if (!bitTest(&self.wram_init, idx)) self.recordUninit(addr);
-                }
+                if (self.track_uninit and !bitTest(&self.wram_init, idx)) self.recordUninit(addr);
                 break :blk self.wram[idx];
             },
             0xE000...0xFDFF => blk: {
                 const idx = addr - 0xE000;
-                if (self.track_uninit) {
-                    @branchHint(.unlikely);
-                    if (!bitTest(&self.wram_init, idx)) self.recordUninit(addr);
-                }
+                if (self.track_uninit and !bitTest(&self.wram_init, idx)) self.recordUninit(addr);
                 break :blk self.wram[idx];
             },
             0xFE00...0xFE9F => self.oam[addr - 0xFE00],
@@ -328,17 +416,33 @@ pub const Bus = struct {
             0xFF00...0xFF7F => self.readIO(@truncate(addr - 0xFF00)),
             0xFF80...0xFFFE => blk: {
                 const idx = addr - 0xFF80;
-                if (self.track_uninit) {
-                    @branchHint(.unlikely);
-                    if (!bitTest(&self.hram_init, idx)) self.recordUninit(addr);
-                }
+                if (self.track_uninit and !bitTest(&self.hram_init, idx)) self.recordUninit(addr);
                 break :blk self.hram[idx];
             },
             0xFFFF => self.ie,
+            else => unreachable,
         };
     }
 
-    pub fn write(self: *Bus, addr: u16, val: u8) void {
+    pub inline fn write(self: *Bus, addr: u16, val: u8) void {
+        switch (@as(u3, @truncate(addr >> 13))) {
+            6 => if (!self.track_uninit) {
+                self.wram[addr & 0x1FFF] = val;
+            } else {
+                @call(.never_inline, writeSlow, .{ self, addr, val });
+            },
+            4 => self.vram[addr & 0x1FFF] = val,
+            7 => if (addr >= 0xFF80 and addr < 0xFFFF and !self.track_uninit) {
+                self.hram[addr - 0xFF80] = val;
+            } else {
+                @call(.never_inline, writeSlow, .{ self, addr, val });
+            },
+            0, 1, 2, 3, 5 => @call(.never_inline, writeSlow, .{ self, addr, val }),
+        }
+    }
+
+    fn writeSlow(self: *Bus, addr: u16, val: u8) void {
+        @branchHint(.cold);
         switch (addr) {
             // MBC3 RAM enable
             0x0000...0x1FFF => self.ram_enabled = (val & 0x0F) == 0x0A,
@@ -348,7 +452,6 @@ pub const Bus = struct {
             0x4000...0x5FFF => self.ram_bank = val,
             // MBC3 RTC latch (no-op)
             0x6000...0x7FFF => {},
-            0x8000...0x9FFF => self.vram[addr - 0x8000] = val,
             0xA000...0xBFFF => {
                 if (self.ram_enabled and self.ram_bank <= 3) {
                     self.sram[@as(usize, self.ram_bank) * 0x2000 + (addr - 0xA000)] = val;
@@ -358,18 +461,12 @@ pub const Bus = struct {
             0xC000...0xDFFF => {
                 const idx = addr - 0xC000;
                 self.wram[idx] = val;
-                if (self.track_uninit) {
-                    @branchHint(.unlikely);
-                    bitSet(&self.wram_init, idx);
-                }
+                if (self.track_uninit) bitSet(&self.wram_init, idx);
             },
             0xE000...0xFDFF => {
                 const idx = addr - 0xE000;
                 self.wram[idx] = val;
-                if (self.track_uninit) {
-                    @branchHint(.unlikely);
-                    bitSet(&self.wram_init, idx);
-                }
+                if (self.track_uninit) bitSet(&self.wram_init, idx);
             },
             0xFE00...0xFE9F => self.oam[addr - 0xFE00] = val,
             0xFEA0...0xFEFF => {},
@@ -377,12 +474,13 @@ pub const Bus = struct {
             0xFF80...0xFFFE => {
                 const idx = addr - 0xFF80;
                 self.hram[idx] = val;
-                if (self.track_uninit) {
-                    @branchHint(.unlikely);
-                    bitSet(&self.hram_init, idx);
-                }
+                if (self.track_uninit) bitSet(&self.hram_init, idx);
             },
-            0xFFFF => self.ie = val,
+            0xFFFF => {
+                self.ie = val;
+                if ((self.ie & self.io[IO.IF] & 0x1F) != 0) self.io_event = true;
+            },
+            else => unreachable,
         }
     }
 
@@ -395,8 +493,10 @@ pub const Bus = struct {
                 if ((sel & 0x20) == 0) lo &= (self.joypad >> 4);
                 break :blk 0xC0 | sel | lo;
             },
+            IO.DIV => @truncate((self.m_cycles -% self.div_reset_cycle) >> 6),
+            IO.LY => self.currentLy(),
             // Report HBlank/VBlank mode so VRAM-wait spinloops (bit 1, [hl]) never stall
-            IO.STAT => (self.io[IO.STAT] & 0xFC) | (if (self.io[IO.LY] >= 144) @as(u8, 1) else 0),
+            IO.STAT => (self.io[IO.STAT] & 0xFC) | (if (self.currentLy() >= 144) @as(u8, 1) else 0),
             IO.IF => self.io[IO.IF] | 0xE0,
             else => self.io[reg],
         };
@@ -410,10 +510,11 @@ pub const Bus = struct {
                 if ((val & 0x80) != 0) {
                     self.serial_transfer = true;
                     self.serial_internal_clock = (val & 0x01) != 0;
+                    if (self.serial_internal_clock) self.io_event = true;
                 }
             },
             IO.DIV => {
-                self.div_counter = 0;
+                self.div_reset_cycle = self.m_cycles;
                 self.io[IO.DIV] = 0;
             },
             IO.DMA => {
@@ -423,7 +524,10 @@ pub const Bus = struct {
                     self.oam[i] = self.readByteDirect(base + @as(u16, @intCast(i)));
                 }
             },
-            IO.IF => self.io[IO.IF] = val & 0x1F,
+            IO.IF => {
+                self.io[IO.IF] = val & 0x1F;
+                if ((self.ie & self.io[IO.IF] & 0x1F) != 0) self.io_event = true;
+            },
             else => self.io[reg] = val,
         }
     }
