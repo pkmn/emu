@@ -226,7 +226,7 @@ pub const Cpu = struct {
         };
     }
 
-    /// Returns true if `op` can write to memory (and thus potentially trigger I/O side effects).
+    /// Returns true if `op` can write to memory (and thus potentially trigger I/O or bank switch).
     pub fn mayWriteMemory(comptime op: u8) bool {
         return switch (op) {
             0x02, 0x08, 0x12, 0x22, 0x32, 0x34, 0x35, 0x36 => true,

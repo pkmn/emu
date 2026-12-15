@@ -12,6 +12,7 @@ pub const IO = bus.IO;
 pub const Link = link.Link;
 pub const Sym = sym.Table;
 pub const Trap = bus.Trap;
+pub const TrapTable = bus.TrapTable;
 
 pub const Machine = struct {
     cpu: Cpu,
@@ -25,6 +26,14 @@ pub const Machine = struct {
         self.instructions = 0;
         self.cycles = 0;
         self.bus.init(rom);
+    }
+
+    /// Initializes the machine in-place with a shared `0xD3`-patched `TrapTable`.
+    pub fn initWithTraps(self: *Machine, table: *const TrapTable) void {
+        self.cpu = .{};
+        self.instructions = 0;
+        self.cycles = 0;
+        self.bus.initWithTraps(table);
     }
 
     /// Resets CPU and RAM in-place while preserving the loaded ROM and installed traps.
@@ -76,41 +85,50 @@ pub const Machine = struct {
     };
 
     /// Runs the fast direct-threaded SM83 loop with `Cpu` kept fully in hardware registers
-    /// (zero stack spills, zero slow-path code bloat). Caller guarantees `!track_uninit`,
-    /// `!vblank_irq`, `!halted`, `!halt_bug`, `!ime_delay`, `pc < 0x8000`, and no pending
-    /// interrupts.
-    fn runFastSlice(self: *Machine, cycle_limit: u64) u64 {
+    /// (zero stack spills, zero slow-path code bloat). When `patched_traps` is true, trapped
+    /// ROM PCs are patched with `0xD3` (`TRAP_OPCODE`) so non-trap instructions pay zero trap
+    /// lookup overhead. Returns M-cycles elapsed (which upper-bounds instructions executed).
+    fn runFastSlice(
+        self: *Machine,
+        comptime patched_traps: bool,
+        cycle_limit: u64,
+    ) u64 {
         @setEvalBranchQuota(20_000);
         assert(self.cpu.pc < 0x8000);
         assert(!self.bus.track_uninit and !self.bus.vblank_irq);
         assert(!self.cpu.halted and !self.cpu.halt_bug and !self.cpu.ime_delay);
         assert((self.bus.ie & self.bus.io[bus.IO.IF] & 0x1F) == 0);
+        assert(patched_traps == (self.bus.trap_table != null));
 
         var cpu_reg = self.cpu;
-        var cycles = self.cycles;
-        var steps: u64 = 0;
+        const start_cycles = self.cycles;
+        var cycles = start_cycles;
         const b = &self.bus;
-        const fb: Bus.FastView = .{ .b = b };
+        const code_rom0 = b.code_rom_ptr;
+        const code_romx = b.code_bank_ptr - 0x4000;
         b.io_event = false;
         defer {
+            const elapsed = cycles - start_cycles;
             self.cpu = cpu_reg;
             self.cycles = cycles;
-            self.instructions += steps;
+            b.m_cycles = cycles;
+            self.instructions += elapsed;
         }
 
         const start_pc = cpu_reg.pc;
-        const first_op = if (start_pc < 0x4000)
-            b.rom_ptr[start_pc]
-        else
-            b.rom_bank_ptr[start_pc - 0x4000];
+        const first_op = (if (start_pc < 0x4000) code_rom0 else code_romx)[start_pc];
         cpu_reg.pc = start_pc +% 1;
 
         dispatch: switch (first_op) {
             inline 0x00...0xFF => |opc| {
+                if (comptime (patched_traps and opc == bus.TRAP_OPCODE)) {
+                    @branchHint(.unlikely);
+                    cpu_reg.pc -%= 1;
+                    break :dispatch;
+                }
+                const fb: Bus.FastView = .{ .b = b, .cycles = cycles };
                 const m = cpu_reg.execComptime(&fb, opc);
                 cycles += m;
-                b.m_cycles = cycles;
-                steps += 1;
                 if (comptime (opc == 0x76 or opc == 0xFB or opc == 0xD9)) break :dispatch;
                 if (comptime Cpu.mayWriteMemory(opc)) {
                     if (b.io_event) {
@@ -121,21 +139,22 @@ pub const Machine = struct {
                 }
                 if (cycles >= cycle_limit) break :dispatch;
                 const pc = cpu_reg.pc;
-                // Break back to outer loop on RAM execution or trap bit hit (eliminates 484 cold
-                // call sites from the 256-way switch so runFastSlice stays inside L1I cache).
-                if (pc >= 0x8000 or b.hasTrapBit(pc)) {
+                if (pc >= 0x8000) {
                     @branchHint(.unlikely);
                     break :dispatch;
                 }
-                const next_op = if (pc < 0x4000)
-                    b.rom_ptr[pc]
-                else
-                    b.rom_bank_ptr[pc - 0x4000];
+                if (comptime !patched_traps) {
+                    if (b.hasTrapBit(pc)) {
+                        @branchHint(.unlikely);
+                        break :dispatch;
+                    }
+                }
+                const next_op = (if (pc < 0x4000) code_rom0 else code_romx)[pc];
                 cpu_reg.pc = pc +% 1;
                 continue :dispatch next_op;
             },
         }
-        return steps;
+        return cycles - start_cycles;
     }
 
     /// Runs instructions in a tight register-resident loop until hitting a registered PC trap,
@@ -183,7 +202,10 @@ pub const Machine = struct {
             {
                 // Every SM83 instruction takes >= 1 M-cycle, so bounding cycles also bounds steps.
                 const cycle_limit = @min(target_cycles, self.cycles +| (max_steps - steps));
-                const ran = @call(.never_inline, runFastSlice, .{ self, cycle_limit });
+                const ran = if (b.trap_table != null)
+                    @call(.never_inline, runFastSlice, .{ self, true, cycle_limit })
+                else
+                    @call(.never_inline, runFastSlice, .{ self, false, cycle_limit });
                 steps += ran;
                 if (stop_on_serial_master and b.serial_transfer and b.serial_internal_clock) {
                     return .{ .trap = null, .steps = steps };

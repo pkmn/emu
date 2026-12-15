@@ -50,6 +50,14 @@ pub const Link = struct {
         self.serial_complete_cycle = 0;
     }
 
+    /// Initializes both consoles in-place with a shared `0xD3`-patched `TrapTable`.
+    pub fn initWithTraps(self: *Link, table: *const bus_mod.TrapTable) void {
+        self.gb1.initWithTraps(table);
+        self.gb2.initWithTraps(table);
+        self.serial_pending = false;
+        self.serial_complete_cycle = 0;
+    }
+
     /// Resets both consoles and serial state in-place while preserving ROM and installed traps.
     pub fn reset(self: *Link) void {
         self.gb1.reset();

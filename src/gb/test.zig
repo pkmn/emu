@@ -537,3 +537,60 @@ test "Sym RGBDS parser" {
     try expectEqualStrings("Start", syms.nearest(0x0F, 0x0150).?.name);
     try expectEqual(@as(?gb.sym.Entry, null), syms.nearest(0x02, 0x4150));
 }
+
+test "TrapTable patched 0xD3 traps preserve ROM reads and bank switching" {
+    var rom = testRom(4);
+    var patched = testRom(4);
+    // Bank 0 at 0x0100: LD A, (0x0104) [reads trapped byte!]; NOP; LD (0x2000), A [switch bank 2];
+    // JP 0x4000
+    rom[0x0100] = 0xFA; // LD A, (a16)
+    rom[0x0101] = 0x04;
+    rom[0x0102] = 0x01;
+    rom[0x0103] = 0x00; // NOP
+    rom[0x0104] = 0x3E; // LD A, 2 (trapped at ROM0!)
+    rom[0x0105] = 0x02;
+    rom[0x0106] = 0xEA; // LD (0x2000), A -> switch to bank 2
+    rom[0x0107] = 0x00;
+    rom[0x0108] = 0x20;
+    rom[0x0109] = 0xC3; // JP 0x4000
+    rom[0x010A] = 0x00;
+    rom[0x010B] = 0x40;
+    // Bank 1 at 0x4000: NOP (not trapped)
+    rom[0x4000] = 0x00;
+    // Bank 2 at 0x4000: INC A (trapped in bank 2!)
+    rom[0x8000] = 0x3C; // INC A
+    rom[0x8001] = 0x00;
+
+    var table: gb.TrapTable = undefined;
+    table.init(&rom, &patched);
+    table.addTrap(0, 0x0104, 10);
+    table.addTrap(2, 0x4000, 20);
+    try expectEqual(gb.bus.TRAP_OPCODE, patched[0x0104]);
+    try expectEqual(gb.bus.TRAP_OPCODE, patched[0x8000]);
+
+    var m: gb.Machine = undefined;
+    m.initWithTraps(&table);
+    m.cpu.pc = 0x0100;
+
+    // Run until trap 10 at 0x0104; LD A, (0x0104) must read original 0x3E, NOT 0xD3!
+    const r1 = m.runSlice(10_000, 10_000, false);
+    try expectEqual(@as(?u16, 10), r1.trap);
+    try expectEqual(@as(u16, 0x0104), m.cpu.pc);
+    try expectEqual(@as(u8, 0x3E), m.cpu.a);
+    try expectEqual(@as(u8, 0x3E), m.bus.peek(0x0104));
+
+    // stepNoTrap executes original LD A, 2 at 0x0104
+    m.stepNoTrap();
+    try expectEqual(@as(u8, 2), m.cpu.a);
+    try expectEqual(@as(u16, 0x0106), m.cpu.pc);
+
+    // Continue through bank switch to bank 2 and hit trap 20 at 0x4000
+    const r2 = m.runSlice(10_000, 10_000, false);
+    try expectEqual(@as(?u16, 20), r2.trap);
+    try expectEqual(@as(u8, 2), m.bus.rom_bank);
+    try expectEqual(@as(u16, 0x4000), m.cpu.pc);
+
+    // stepNoTrap executes original INC A (2 -> 3)
+    m.stepNoTrap();
+    try expectEqual(@as(u8, 3), m.cpu.a);
+}
