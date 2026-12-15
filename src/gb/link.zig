@@ -1,6 +1,7 @@
 const bus_mod = @import("bus.zig");
 const cpu_mod = @import("cpu.zig");
 const gb = @import("gb.zig");
+const std = @import("std");
 
 const IO = bus_mod.IO;
 const Machine = gb.Machine;
@@ -9,6 +10,9 @@ const Machine = gb.Machine;
 pub const SERIAL_TRANSFER_CYCLES: u64 = 1024;
 /// M-cycles per Game Boy video frame (70224 T-cycles / 4).
 pub const FRAME_CYCLES: u64 = 17556;
+/// Max M-cycle slice for free-running console interleaving (<= SERIAL_TRANSFER_CYCLES so serial
+/// timing stays cycle-exact with single-instruction stepping).
+const SLICE_CYCLES: u64 = SERIAL_TRANSFER_CYCLES;
 
 pub const ConsoleId = enum(u1) {
     gb1 = 0,
@@ -18,6 +22,15 @@ pub const ConsoleId = enum(u1) {
 pub const StepEvent = struct {
     console: ConsoleId,
     trap: u16,
+};
+
+pub const RunResult = union(enum) {
+    trap: struct {
+        console: ConsoleId,
+        trap: u16,
+        steps: u64,
+    },
+    budget_exceeded: u64,
 };
 
 /// Dual-Game Boy hardware link-cable runner.
@@ -106,6 +119,70 @@ pub const Link = struct {
         }
         self.tickSerial(gb1_paused, gb2_paused);
         return null;
+    }
+
+    /// Runs both consoles in cycle-bounded slices until either hits a PC trap or `budget` total
+    /// SM83 instructions have been executed. Preserves exact serial link-cable transfer timing.
+    pub fn runUntilTrap(
+        self: *Link,
+        gb1_paused: bool,
+        gb2_paused: bool,
+        budget: u64,
+    ) RunResult {
+        comptime std.debug.assert(SLICE_CYCLES <= SERIAL_TRANSFER_CYCLES);
+        std.debug.assert(!gb1_paused or !gb2_paused);
+        var steps: u64 = 0;
+        while (steps < budget) {
+            self.tickSerial(gb1_paused, gb2_paused);
+            const rem = budget - steps;
+
+            if (gb1_paused) {
+                const target = if (self.serial_pending and
+                    self.gb2.cycles < self.serial_complete_cycle)
+                    self.serial_complete_cycle
+                else
+                    std.math.maxInt(u64);
+                const r = self.gb2.runSlice(target, rem, false);
+                steps += r.steps;
+                if (r.trap) |t| return .{ .trap = .{ .console = .gb2, .trap = t, .steps = steps } };
+            } else if (gb2_paused) {
+                const target = if (self.serial_pending and
+                    self.gb1.cycles < self.serial_complete_cycle)
+                    self.serial_complete_cycle
+                else
+                    std.math.maxInt(u64);
+                const r = self.gb1.runSlice(target, rem, !self.serial_pending);
+                steps += r.steps;
+                if (r.trap) |t| return .{ .trap = .{ .console = .gb1, .trap = t, .steps = steps } };
+            } else if (self.serial_pending) {
+                if (self.gb1.cycles < self.serial_complete_cycle) {
+                    const r = self.gb1.runSlice(self.serial_complete_cycle, rem, false);
+                    steps += r.steps;
+                    if (r.trap) |t| {
+                        return .{ .trap = .{ .console = .gb1, .trap = t, .steps = steps } };
+                    }
+                } else if (self.gb2.cycles < self.serial_complete_cycle) {
+                    const r = self.gb2.runSlice(self.serial_complete_cycle, rem, false);
+                    steps += r.steps;
+                    if (r.trap) |t| {
+                        return .{ .trap = .{ .console = .gb2, .trap = t, .steps = steps } };
+                    }
+                } else {
+                    self.completeSerialTransfer();
+                }
+            } else if (self.gb1.cycles <= self.gb2.cycles) {
+                const target = self.gb2.cycles + SLICE_CYCLES;
+                const r = self.gb1.runSlice(target, rem, true);
+                steps += r.steps;
+                if (r.trap) |t| return .{ .trap = .{ .console = .gb1, .trap = t, .steps = steps } };
+            } else {
+                const target = self.gb1.cycles;
+                const r = self.gb2.runSlice(target, rem, false);
+                steps += r.steps;
+                if (r.trap) |t| return .{ .trap = .{ .console = .gb2, .trap = t, .steps = steps } };
+            }
+        }
+        return .{ .budget_exceeded = steps };
     }
 
     pub fn machine(self: *Link, id: ConsoleId) *Machine {

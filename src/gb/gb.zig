@@ -1,3 +1,6 @@
+const std = @import("std");
+const assert = std.debug.assert;
+
 pub const bus = @import("bus.zig");
 pub const cpu = @import("cpu.zig");
 pub const link = @import("link.zig");
@@ -65,6 +68,143 @@ pub const Machine = struct {
         self.addCycles(m);
         self.instructions += 1;
         return null;
+    }
+
+    pub const SliceResult = struct {
+        trap: ?u16 = null,
+        steps: u64 = 0,
+    };
+
+    /// Runs the fast direct-threaded SM83 loop with `Cpu` kept fully in hardware registers
+    /// (zero stack spills, zero slow-path code bloat). Caller guarantees `!track_uninit`,
+    /// `!vblank_irq`, `!halted`, `!halt_bug`, `!ime_delay`, `pc < 0x8000`, and no pending
+    /// interrupts.
+    fn runFastSlice(self: *Machine, cycle_limit: u64) u64 {
+        @setEvalBranchQuota(20_000);
+        assert(self.cpu.pc < 0x8000);
+        assert(!self.bus.track_uninit and !self.bus.vblank_irq);
+        assert(!self.cpu.halted and !self.cpu.halt_bug and !self.cpu.ime_delay);
+        assert((self.bus.ie & self.bus.io[bus.IO.IF] & 0x1F) == 0);
+
+        var cpu_reg = self.cpu;
+        var cycles = self.cycles;
+        var steps: u64 = 0;
+        const b = &self.bus;
+        const fb: Bus.FastView = .{ .b = b };
+        b.io_event = false;
+        defer {
+            self.cpu = cpu_reg;
+            self.cycles = cycles;
+            self.instructions += steps;
+        }
+
+        const start_pc = cpu_reg.pc;
+        const first_op = if (start_pc < 0x4000)
+            b.rom_ptr[start_pc]
+        else
+            b.rom_bank_ptr[start_pc - 0x4000];
+        cpu_reg.pc = start_pc +% 1;
+
+        dispatch: switch (first_op) {
+            inline 0x00...0xFF => |opc| {
+                const m = cpu_reg.execComptime(&fb, opc);
+                cycles += m;
+                b.m_cycles = cycles;
+                steps += 1;
+                if (comptime (opc == 0x76 or opc == 0xFB or opc == 0xD9)) break :dispatch;
+                if (comptime Cpu.mayWriteMemory(opc)) {
+                    if (b.io_event) {
+                        @branchHint(.unlikely);
+                        b.io_event = false;
+                        break :dispatch;
+                    }
+                }
+                if (cycles >= cycle_limit) break :dispatch;
+                const pc = cpu_reg.pc;
+                // Break back to outer loop on RAM execution or trap bit hit (eliminates 484 cold
+                // call sites from the 256-way switch so runFastSlice stays inside L1I cache).
+                if (pc >= 0x8000 or b.hasTrapBit(pc)) {
+                    @branchHint(.unlikely);
+                    break :dispatch;
+                }
+                const next_op = if (pc < 0x4000)
+                    b.rom_ptr[pc]
+                else
+                    b.rom_bank_ptr[pc - 0x4000];
+                cpu_reg.pc = pc +% 1;
+                continue :dispatch next_op;
+            },
+        }
+        return steps;
+    }
+
+    /// Runs instructions in a tight register-resident loop until hitting a registered PC trap,
+    /// reaching `target_cycles`, exhausting `max_steps`, or (when `stop_on_serial_master` is set)
+    /// arming an internal-clock serial transfer (`SC = 0x81`).
+    pub fn runSlice(
+        self: *Machine,
+        target_cycles: u64,
+        max_steps: u64,
+        stop_on_serial_master: bool,
+    ) SliceResult {
+        var steps: u64 = 0;
+        const b = &self.bus;
+
+        while (steps < max_steps and self.cycles < target_cycles) {
+            if ((b.ie & b.io[bus.IO.IF] & 0x1F) != 0) {
+                @branchHint(.unlikely);
+                if (self.cpu.serviceInterrupts(b) != 0) {
+                    self.addCycles(5);
+                    self.instructions += 1;
+                    steps += 1;
+                    continue;
+                }
+            }
+            if (self.cpu.halted) {
+                @branchHint(.unlikely);
+                if (!b.vblank_irq and target_cycles < std.math.maxInt(u64)) {
+                    const delta = @min(target_cycles - self.cycles, max_steps - steps);
+                    self.addCycles(delta);
+                    self.instructions += delta;
+                    steps += delta;
+                    break;
+                }
+                self.addCycles(1);
+                self.instructions += 1;
+                steps += 1;
+                continue;
+            }
+            if (b.lookupTrap(self.cpu.pc)) |trap_id| {
+                return .{ .trap = trap_id, .steps = steps };
+            }
+
+            if (self.cpu.pc < 0x8000 and !b.track_uninit and !b.vblank_irq and
+                !self.cpu.halt_bug and !self.cpu.ime_delay)
+            {
+                // Every SM83 instruction takes >= 1 M-cycle, so bounding cycles also bounds steps.
+                const cycle_limit = @min(target_cycles, self.cycles +| (max_steps - steps));
+                const ran = @call(.never_inline, runFastSlice, .{ self, cycle_limit });
+                steps += ran;
+                if (stop_on_serial_master and b.serial_transfer and b.serial_internal_clock) {
+                    return .{ .trap = null, .steps = steps };
+                }
+                continue;
+            }
+
+            if (b.track_uninit) {
+                @branchHint(.unlikely);
+                b.trace_pc = self.cpu.pc;
+            }
+            const m = @call(.never_inline, Cpu.stepInstruction, .{ &self.cpu, b });
+            self.addCycles(m);
+            self.instructions += 1;
+            steps += 1;
+            if (stop_on_serial_master and b.serial_transfer and b.serial_internal_clock) {
+                @branchHint(.unlikely);
+                break;
+            }
+        }
+        return .{ .trap = null, .steps = steps };
     }
 
     /// Executes the instruction at the current PC without checking traps
