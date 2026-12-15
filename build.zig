@@ -5,7 +5,7 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
     const test_filter = b.option([]const u8, "test-filter", "Skip tests that do not match filter");
 
-    _ = b.addModule("emu", .{
+    const emu = b.addModule("emu", .{
         .root_source_file = b.path("src/emu.zig"),
     });
 
@@ -41,11 +41,14 @@ pub fn build(b: *std.Build) void {
     }
 
     const pokered_step = b.step("pokered", "Assemble pokered.gbc and pokered.sym");
+    const pokered_test_step = b.step("test-pokered", "Run pokered emulation and hook tests");
     const rgbds_name = rgbdsDepName(b.graph.host.result);
 
     b.declareDependencyStep(pokered_step, "pokered");
+    b.declareDependencyStep(pokered_test_step, "pokered");
     if (rgbds_name) |rn| {
         b.declareDependencyStep(pokered_step, rn);
+        b.declareDependencyStep(pokered_test_step, rn);
     }
 
     const pokered_dep = b.dependencyStep(pokered_step, "pokered", .{});
@@ -72,6 +75,25 @@ pub fn build(b: *std.Build) void {
         b.addNamedLazyPath("pokered.gbc", pokered_rom);
         b.addNamedLazyPath("pokered.sym", pokered_sym);
         pokered_step.dependOn(&run_pokered.step);
+
+        const pokered_test_options = b.addOptions();
+        pokered_test_options.addOptionPath("rom", pokered_rom);
+        pokered_test_options.addOptionPath("sym", pokered_sym);
+
+        const pokered_tests = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/pokered/test.zig"),
+                .target = target,
+                .optimize = optimize,
+                .single_threaded = true,
+                .imports = &.{
+                    .{ .name = "build_options", .module = pokered_test_options.createModule() },
+                    .{ .name = "emu", .module = emu },
+                },
+            }),
+            .filters = if (test_filter) |f| &.{f} else &.{},
+        });
+        pokered_test_step.dependOn(&b.addRunArtifact(pokered_tests).step);
     }
 }
 
