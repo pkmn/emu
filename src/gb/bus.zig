@@ -44,60 +44,120 @@ pub const UninitRead = struct {
     bank: u8,
 };
 
+const TRAP_WORDS = 0x8000 / 64;
+const WRAM_INIT_WORDS = 0x2000 / 64;
+const HRAM_INIT_WORDS = 2;
+
+inline fn bitTest(words: anytype, idx: usize) bool {
+    const bit: u6 = @truncate(idx);
+    return (words[idx >> 6] & (@as(u64, 1) << bit)) != 0;
+}
+
+inline fn bitSet(words: anytype, idx: usize) void {
+    const bit: u6 = @truncate(idx);
+    words[idx >> 6] |= (@as(u64, 1) << bit);
+}
+
 pub const Bus = struct {
-    rom: []const u8,
+    // Hot fields grouped in the first cache lines.
+    rom_ptr: [*]const u8,
+    rom_bank_ptr: [*]const u8,
+    rom_len: usize,
     rom_bank_mask: u8,
-    rom_bank: u8 = 1,
-    ram_bank: u8 = 0,
-    ram_enabled: bool = false,
-
-    vram: [0x2000]u8 = @splat(0),
-    sram: [4 * 0x2000]u8 = @splat(0),
-    wram: [0x2000]u8 = @splat(0),
-    oam: [0xA0]u8 = @splat(0),
-    io: [0x80]u8 = @splat(0),
-    hram: [0x7F]u8 = @splat(0),
-    ie: u8 = 0,
-
-    // Hardware state
-    div_counter: u16 = 0,
-    ly_cycle: u16 = 0,
+    rom_bank: u8,
+    ram_bank: u8,
+    ram_enabled: bool,
+    sram_dirty: bool,
+    ie: u8,
     /// Whether passing LY == 144 raises INT_VBLANK. Disabled when DelayFrame is hooked so
     /// VBlank ISR does not run against uninitialized audio/DMA state.
-    vblank_irq: bool = false,
+    vblank_irq: bool,
     /// Active-low joypad button masks: low nibble = d-pad (Down,Up,Left,Right),
     /// high nibble = buttons (Start,Select,B,A). 0 = pressed, 1 = released.
-    joypad: u8 = 0xFF,
+    joypad: u8,
+    // Serial transfer trigger state (observed by link.zig).
+    serial_transfer: bool,
+    serial_internal_clock: bool,
+    // Optional uninitialized WRAM/HRAM read tracker for harness bringup.
+    track_uninit: bool,
+    div_counter: u16,
+    ly_cycle: u16,
+    trace_pc: u16,
+    trap_len: usize,
 
-    // Serial transfer trigger state (observed by link.zig)
-    serial_transfer: bool = false,
-    serial_internal_clock: bool = false,
+    io: [0x80]u8,
+    hram: [0x7F]u8,
+    wram: [0x2000]u8,
 
-    // Optional uninitialized WRAM/HRAM read tracker for harness bringup
-    track_uninit: bool = false,
-    wram_init: std.StaticBitSet(0x2000) = .empty,
-    hram_init: std.StaticBitSet(0x7F) = .empty,
-    uninit_count: usize = 0,
-    uninit_reads: [64]UninitRead = undefined,
-    trace_pc: u16 = 0,
+    // Fast PC-trap lookup (4 KiB bitset covers ROM 0x0000..0x7FFF in L1 cache).
+    trap_bits: [TRAP_WORDS]u64,
+    traps: [MAX_TRAPS]Trap,
 
-    // Fast PC-trap lookup (4 KiB bitset covers ROM 0x0000..0x7FFF in L1 cache)
-    trap_bits: std.StaticBitSet(0x8000) = .empty,
-    traps: [MAX_TRAPS]Trap = undefined,
-    trap_len: usize = 0,
+    // Colder memory regions placed after hot state.
+    vram: [0x2000]u8,
+    oam: [0xA0]u8,
+    sram: [4 * 0x2000]u8,
 
-    pub fn init(rom: []const u8) Bus {
+    // Debug-only uninitialized RAM tracker storage.
+    wram_init: [WRAM_INIT_WORDS]u64,
+    hram_init: [HRAM_INIT_WORDS]u64,
+    uninit_count: usize,
+    uninit_reads: [64]UninitRead,
+
+    /// Initializes the bus in-place without copying the ~55 KiB struct onto the stack.
+    pub fn init(self: *Bus, rom: []const u8) void {
         assert(rom.len >= 0x8000 and (rom.len % 0x4000) == 0);
         const banks = rom.len / 0x4000;
         assert(banks >= 2 and banks <= 256 and std.math.isPowerOfTwo(banks));
-        var bus: Bus = .{
-            .rom = rom,
-            .rom_bank_mask = @intCast(banks - 1),
-        };
-        // Default post-boot I/O state: LCD on, VBlank mode accessible
-        bus.io[IO.LCDC] = 0x91;
-        bus.io[IO.LY] = 0x90; // 144 (VBlank)
-        return bus;
+
+        self.rom_ptr = rom.ptr;
+        self.rom_len = rom.len;
+        self.rom_bank_mask = @intCast(banks - 1);
+        self.trap_len = 0;
+        @memset(&self.trap_bits, 0);
+        self.sram_dirty = true;
+        self.reset();
+    }
+
+    /// Resets RAM, I/O, banking, and timers in-place while preserving registered ROM and traps.
+    pub fn reset(self: *Bus) void {
+        self.rom_bank = 1;
+        self.rom_bank_ptr = self.rom_ptr + 0x4000;
+        self.ram_bank = 0;
+        self.ram_enabled = false;
+        self.ie = 0;
+        self.vblank_irq = false;
+        self.joypad = 0xFF;
+        self.serial_transfer = false;
+        self.serial_internal_clock = false;
+        self.track_uninit = false;
+        self.div_counter = 0;
+        self.ly_cycle = 0;
+        self.trace_pc = 0;
+        self.uninit_count = 0;
+
+        @memset(&self.io, 0);
+        @memset(&self.hram, 0);
+        @memset(&self.wram, 0);
+        @memset(&self.vram, 0);
+        @memset(&self.oam, 0);
+        if (self.sram_dirty) {
+            @memset(&self.sram, 0);
+            self.sram_dirty = false;
+        }
+        @memset(&self.wram_init, 0);
+        @memset(&self.hram_init, 0);
+
+        // Default post-boot I/O state: LCD on, VBlank mode accessible.
+        self.io[IO.LCDC] = 0x91;
+        self.io[IO.LY] = 0x90; // 144 (VBlank)
+    }
+
+    pub inline fn setRomBank(self: *Bus, bank: u8) void {
+        const masked = (bank & 0x7F) & self.rom_bank_mask;
+        const actual = if (masked == 0) @as(u8, 1) else masked;
+        self.rom_bank = actual;
+        self.rom_bank_ptr = self.rom_ptr + @as(usize, actual) * 0x4000;
     }
 
     pub fn addTrap(self: *Bus, bank: u8, addr: u16, id: u16) void {
@@ -105,11 +165,16 @@ pub const Bus = struct {
         assert(self.trap_len < MAX_TRAPS);
         self.traps[self.trap_len] = .{ .bank = bank, .addr = addr, .id = id };
         self.trap_len += 1;
-        self.trap_bits.set(addr);
+        bitSet(&self.trap_bits, addr);
     }
 
     pub inline fn lookupTrap(self: *const Bus, pc: u16) ?u16 {
-        if (pc >= 0x8000 or !self.trap_bits.isSet(pc)) return null;
+        if (pc >= 0x8000 or !bitTest(&self.trap_bits, pc)) return null;
+        return @call(.never_inline, lookupTrapSlow, .{ self, pc });
+    }
+
+    pub fn lookupTrapSlow(self: *const Bus, pc: u16) ?u16 {
+        @branchHint(.cold);
         for (self.traps[0..self.trap_len]) |t| {
             if (t.addr == pc and (t.bank == Trap.ANY_BANK or t.bank == self.rom_bank)) {
                 return t.id;
@@ -122,9 +187,9 @@ pub const Bus = struct {
         for (0..len) |i| {
             const addr: u16 = start + @as(u16, @intCast(i));
             if (addr >= 0xC000 and addr < 0xE000) {
-                self.wram_init.set(addr - 0xC000);
+                bitSet(&self.wram_init, addr - 0xC000);
             } else if (addr >= 0xFF80 and addr < 0xFFFF) {
-                self.hram_init.set(addr - 0xFF80);
+                bitSet(&self.hram_init, addr - 0xFF80);
             }
         }
     }
@@ -132,15 +197,16 @@ pub const Bus = struct {
     pub fn writeByteDirect(self: *Bus, addr: u16, val: u8) void {
         if (addr >= 0xC000 and addr < 0xE000) {
             self.wram[addr - 0xC000] = val;
-            if (self.track_uninit) self.wram_init.set(addr - 0xC000);
+            if (self.track_uninit) bitSet(&self.wram_init, addr - 0xC000);
         } else if (addr >= 0xFF80 and addr < 0xFFFF) {
             self.hram[addr - 0xFF80] = val;
-            if (self.track_uninit) self.hram_init.set(addr - 0xFF80);
+            if (self.track_uninit) bitSet(&self.hram_init, addr - 0xFF80);
         } else if (addr >= 0x8000 and addr < 0xA000) {
             self.vram[addr - 0x8000] = val;
         } else if (addr >= 0xA000 and addr < 0xC000) {
             const idx = (@as(usize, self.ram_bank & 3) * 0x2000) + (addr - 0xA000);
             self.sram[idx] = val;
+            self.sram_dirty = true;
         } else if (addr >= 0xFF00 and addr < 0xFF80) {
             self.io[addr - 0xFF00] = val;
         } else if (addr == 0xFFFF) {
@@ -156,8 +222,8 @@ pub const Bus = struct {
 
     pub fn readByteDirect(self: *const Bus, addr: u16) u8 {
         return switch (addr) {
-            0x0000...0x3FFF => self.rom[addr],
-            0x4000...0x7FFF => self.rom[@as(usize, self.rom_bank) * 0x4000 + (addr - 0x4000)],
+            0x0000...0x3FFF => self.rom_ptr[addr],
+            0x4000...0x7FFF => self.rom_bank_ptr[addr - 0x4000],
             0x8000...0x9FFF => self.vram[addr - 0x8000],
             0xA000...0xBFFF => self.sram[@as(usize, self.ram_bank & 3) * 0x2000 + (addr - 0xA000)],
             0xC000...0xDFFF => self.wram[addr - 0xC000],
@@ -171,9 +237,9 @@ pub const Bus = struct {
     }
 
     pub fn readRomBank(self: *const Bus, bank: u8, addr: u16) u8 {
-        if (addr < 0x4000) return self.rom[addr];
+        if (addr < 0x4000) return self.rom_ptr[addr];
         assert(addr < 0x8000);
-        return self.rom[@as(usize, bank & self.rom_bank_mask) * 0x4000 + (addr - 0x4000)];
+        return self.rom_ptr[@as(usize, bank & self.rom_bank_mask) * 0x4000 + (addr - 0x4000)];
     }
 
     pub fn readU16BE(self: *const Bus, addr: u16) u16 {
@@ -195,9 +261,10 @@ pub const Bus = struct {
         self.ly_cycle +%= t_cycles;
         if (self.ly_cycle >= 456) {
             self.ly_cycle -= 456;
-            const next_ly = (self.io[IO.LY] + 1) % 154;
-            self.io[IO.LY] = next_ly;
-            if (next_ly == 144 and self.vblank_irq) self.io[IO.IF] |= cpu.INT_VBLANK;
+            const next_ly = self.io[IO.LY] + 1;
+            const wrapped = if (next_ly >= 154) @as(u8, 0) else next_ly;
+            self.io[IO.LY] = wrapped;
+            if (wrapped == 144 and self.vblank_irq) self.io[IO.IF] |= cpu.INT_VBLANK;
         }
     }
 
@@ -208,8 +275,8 @@ pub const Bus = struct {
     /// Side-effect-free read (does not record uninitialized reads).
     pub fn peek(self: *const Bus, addr: u16) u8 {
         return switch (addr) {
-            0x0000...0x3FFF => self.rom[addr],
-            0x4000...0x7FFF => self.rom[@as(usize, self.rom_bank) * 0x4000 + (addr - 0x4000)],
+            0x0000...0x3FFF => self.rom_ptr[addr],
+            0x4000...0x7FFF => self.rom_bank_ptr[addr - 0x4000],
             0x8000...0x9FFF => self.vram[addr - 0x8000],
             0xA000...0xBFFF => if (self.ram_enabled)
                 if (self.ram_bank <= 3)
@@ -230,8 +297,8 @@ pub const Bus = struct {
 
     pub fn read(self: *Bus, addr: u16) u8 {
         return switch (addr) {
-            0x0000...0x3FFF => self.rom[addr],
-            0x4000...0x7FFF => self.rom[@as(usize, self.rom_bank) * 0x4000 + (addr - 0x4000)],
+            0x0000...0x3FFF => self.rom_ptr[addr],
+            0x4000...0x7FFF => self.rom_bank_ptr[addr - 0x4000],
             0x8000...0x9FFF => self.vram[addr - 0x8000],
             0xA000...0xBFFF => if (self.ram_enabled)
                 if (self.ram_bank <= 3)
@@ -242,12 +309,18 @@ pub const Bus = struct {
                 0xFF,
             0xC000...0xDFFF => blk: {
                 const idx = addr - 0xC000;
-                if (self.track_uninit and !self.wram_init.isSet(idx)) self.recordUninit(addr);
+                if (self.track_uninit) {
+                    @branchHint(.unlikely);
+                    if (!bitTest(&self.wram_init, idx)) self.recordUninit(addr);
+                }
                 break :blk self.wram[idx];
             },
             0xE000...0xFDFF => blk: {
                 const idx = addr - 0xE000;
-                if (self.track_uninit and !self.wram_init.isSet(idx)) self.recordUninit(addr);
+                if (self.track_uninit) {
+                    @branchHint(.unlikely);
+                    if (!bitTest(&self.wram_init, idx)) self.recordUninit(addr);
+                }
                 break :blk self.wram[idx];
             },
             0xFE00...0xFE9F => self.oam[addr - 0xFE00],
@@ -255,7 +328,10 @@ pub const Bus = struct {
             0xFF00...0xFF7F => self.readIO(@truncate(addr - 0xFF00)),
             0xFF80...0xFFFE => blk: {
                 const idx = addr - 0xFF80;
-                if (self.track_uninit and !self.hram_init.isSet(idx)) self.recordUninit(addr);
+                if (self.track_uninit) {
+                    @branchHint(.unlikely);
+                    if (!bitTest(&self.hram_init, idx)) self.recordUninit(addr);
+                }
                 break :blk self.hram[idx];
             },
             0xFFFF => self.ie,
@@ -267,10 +343,7 @@ pub const Bus = struct {
             // MBC3 RAM enable
             0x0000...0x1FFF => self.ram_enabled = (val & 0x0F) == 0x0A,
             // MBC3 ROM bank select (7-bit, bank 0 maps to 1)
-            0x2000...0x3FFF => {
-                const bank = (val & 0x7F) & self.rom_bank_mask;
-                self.rom_bank = if (bank == 0) 1 else bank;
-            },
+            0x2000...0x3FFF => self.setRomBank(val),
             // MBC3 RAM bank / RTC register select
             0x4000...0x5FFF => self.ram_bank = val,
             // MBC3 RTC latch (no-op)
@@ -279,17 +352,24 @@ pub const Bus = struct {
             0xA000...0xBFFF => {
                 if (self.ram_enabled and self.ram_bank <= 3) {
                     self.sram[@as(usize, self.ram_bank) * 0x2000 + (addr - 0xA000)] = val;
+                    self.sram_dirty = true;
                 }
             },
             0xC000...0xDFFF => {
                 const idx = addr - 0xC000;
                 self.wram[idx] = val;
-                if (self.track_uninit) self.wram_init.set(idx);
+                if (self.track_uninit) {
+                    @branchHint(.unlikely);
+                    bitSet(&self.wram_init, idx);
+                }
             },
             0xE000...0xFDFF => {
                 const idx = addr - 0xE000;
                 self.wram[idx] = val;
-                if (self.track_uninit) self.wram_init.set(idx);
+                if (self.track_uninit) {
+                    @branchHint(.unlikely);
+                    bitSet(&self.wram_init, idx);
+                }
             },
             0xFE00...0xFE9F => self.oam[addr - 0xFE00] = val,
             0xFEA0...0xFEFF => {},
@@ -297,7 +377,10 @@ pub const Bus = struct {
             0xFF80...0xFFFE => {
                 const idx = addr - 0xFF80;
                 self.hram[idx] = val;
-                if (self.track_uninit) self.hram_init.set(idx);
+                if (self.track_uninit) {
+                    @branchHint(.unlikely);
+                    bitSet(&self.hram_init, idx);
+                }
             },
             0xFFFF => self.ie = val,
         }

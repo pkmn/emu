@@ -11,13 +11,25 @@ pub const Sym = sym.Table;
 pub const Trap = bus.Trap;
 
 pub const Machine = struct {
-    cpu: Cpu = .{},
+    cpu: Cpu,
+    instructions: u64,
+    cycles: u64,
     bus: Bus,
-    instructions: u64 = 0,
-    cycles: u64 = 0,
 
-    pub fn init(rom: []const u8) Machine {
-        return .{ .bus = Bus.init(rom) };
+    /// Initializes the machine in-place without copying ~55 KiB onto the stack.
+    pub fn init(self: *Machine, rom: []const u8) void {
+        self.cpu = .{};
+        self.instructions = 0;
+        self.cycles = 0;
+        self.bus.init(rom);
+    }
+
+    /// Resets CPU and RAM in-place while preserving the loaded ROM and installed traps.
+    pub fn reset(self: *Machine) void {
+        self.cpu = .{};
+        self.instructions = 0;
+        self.cycles = 0;
+        self.bus.reset();
     }
 
     /// Steps one instruction (or interrupt dispatch), advancing hardware timers.

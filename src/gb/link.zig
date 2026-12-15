@@ -26,14 +26,23 @@ pub const StepEvent = struct {
 pub const Link = struct {
     gb1: Machine,
     gb2: Machine,
-    serial_pending: bool = false,
-    serial_complete_cycle: u64 = 0,
+    serial_pending: bool,
+    serial_complete_cycle: u64,
 
-    pub fn init(rom: []const u8) Link {
-        return .{
-            .gb1 = Machine.init(rom),
-            .gb2 = Machine.init(rom),
-        };
+    /// Initializes both consoles in-place without copying ~110 KiB onto the stack.
+    pub fn init(self: *Link, rom: []const u8) void {
+        self.gb1.init(rom);
+        self.gb2.init(rom);
+        self.serial_pending = false;
+        self.serial_complete_cycle = 0;
+    }
+
+    /// Resets both consoles and serial state in-place while preserving ROM and installed traps.
+    pub fn reset(self: *Link) void {
+        self.gb1.reset();
+        self.gb2.reset();
+        self.serial_pending = false;
+        self.serial_complete_cycle = 0;
     }
 
     /// Checks whether `gb1` initiated an internal-clock serial transfer and completes any

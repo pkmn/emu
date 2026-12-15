@@ -179,7 +179,8 @@ test "Machine PC trap hook" {
     rom[0x0201] = 0x11;
     rom[0x0202] = 0xC9;
 
-    var m = gb.Machine.init(&rom);
+    var m: gb.Machine = undefined;
+    m.init(&rom);
     m.cpu.pc = 0x0100;
     m.cpu.sp = 0xD000;
     m.bus.addTrap(gb.Trap.ANY_BANK, 0x0200, 42);
@@ -208,7 +209,8 @@ test "Bus MBC3 ROM banking" {
     rom[0x8000] = 0x22; // bank 2
     rom[0xC000] = 0x33; // bank 3
 
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
     try expectEqual(@as(u8, 0xAA), bus.read(0x0000));
     try expectEqual(@as(u8, 0x11), bus.read(0x4000));
 
@@ -226,7 +228,8 @@ test "Bus MBC3 ROM banking" {
 
 test "Bus MBC3 SRAM banking" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     // Disabled SRAM reads 0xFF and ignores writes
     bus.write(0xA000, 0x12);
@@ -252,7 +255,8 @@ test "Bus MBC3 SRAM banking" {
 
 test "Bus echo RAM mirror" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     bus.write(0xC123, 0xAB);
     try expectEqual(@as(u8, 0xAB), bus.read(0xE123));
@@ -262,7 +266,8 @@ test "Bus echo RAM mirror" {
 
 test "Bus OAM DMA transfer" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     bus.writeByteDirect(0xC100, 0x5A);
     bus.writeByteDirect(0xC19F, 0xA5);
@@ -273,7 +278,8 @@ test "Bus OAM DMA transfer" {
 
 test "Bus DIV LY STAT hardware tick" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     // 64 M-cycles = 256 T-cycles -> DIV increments by 1
     bus.tick(64);
@@ -295,7 +301,8 @@ test "Bus DIV LY STAT hardware tick" {
 
 test "Bus JOYP matrix select" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     // Press Right (bit 0 = 0) and A (bit 4 = 0)
     bus.joypad = 0xFF & ~@as(u8, 0x11);
@@ -312,7 +319,8 @@ test "Bus JOYP matrix select" {
 
 test "Bus banked PC traps" {
     const rom = testRom(4);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     bus.addTrap(2, 0x4567, 7);
     bus.addTrap(gb.Trap.ANY_BANK, 0x0123, 9);
@@ -326,7 +334,8 @@ test "Bus banked PC traps" {
 
 test "Bus uninitialized RAM tracking" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     bus.track_uninit = true;
     bus.trace_pc = 0x4123;
@@ -356,7 +365,8 @@ test "Bus uninitialized RAM tracking" {
 
 test "Bus big-endian 16-bit helpers" {
     const rom = testRom(2);
-    var bus = gb.Bus.init(&rom);
+    var bus: gb.Bus = undefined;
+    bus.init(&rom);
 
     bus.writeU16BE(0xC200, 0x1234);
     try expectEqual(@as(u8, 0x12), bus.readByteDirect(0xC200));
@@ -378,7 +388,8 @@ test "Link master-slave serial transfer" {
     rom[0x0101] = 0x76; // HALT
     rom[0x0102] = 0x00; // NOP
 
-    var link = gb.Link.init(&rom);
+    var link: gb.Link = undefined;
+    link.init(&rom);
     // Master (gb1) sends 0xA5 with SC=0x81; slave (gb2) sends 0x5A with SC=0x80
     link.gb1.cpu.pc = 0x0100;
     link.gb1.cpu.sp = 0xD000;
@@ -414,7 +425,8 @@ test "Link master-slave serial transfer" {
 
 test "Link master disconnected slave" {
     const rom = testRom(2);
-    var link = gb.Link.init(&rom);
+    var link: gb.Link = undefined;
+    link.init(&rom);
 
     link.gb1.bus.write(0xFF00 + gb.IO.SB, 0x33);
     link.gb1.bus.write(0xFF00 + gb.IO.SC, 0x81);
@@ -436,7 +448,8 @@ test "Link paused console scheduling" {
     rom[0x0100] = 0x00; // NOP
     rom[0x0101] = 0x00; // NOP
 
-    var link = gb.Link.init(&rom);
+    var link: gb.Link = undefined;
+    link.init(&rom);
     link.gb1.cpu.pc = 0x0100;
     link.gb2.cpu.pc = 0x0100;
     link.gb1.bus.write(0xFF00 + gb.IO.SB, 0x11);
