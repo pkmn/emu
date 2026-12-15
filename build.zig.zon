@@ -9,6 +9,26 @@
             .hash = "N-V-__8AAEKG-Qm7vJ0t2lyamLlU4dBSLIjUaLqumPwi0Ddk",
             .lazy = true,
         },
+        .pokered = .{
+            .url = "git+https://github.com/pret/pokered#1982c0c7c5fee5ce28c6e3406cca1f4dc6b2b9c7",
+            .hash = "N-V-__8AACq0QACwgVO23PE547Jd0Ogi29eQayv0Sd9rc707",
+            .lazy = true,
+        },
+        .rgbds_linux_x86_64 = .{
+            .url = "https://github.com/gbdev/rgbds/releases/download/v1.0.4/rgbds-linux-x86_64.tar.xz",
+            .hash = "N-V-__8AADZSjgC2aGJuTDpoEyfyAdOuQKFqNSO9xbfMFCM8",
+            .lazy = true,
+        },
+        .rgbds_macos = .{
+            .url = "https://github.com/gbdev/rgbds/releases/download/v1.0.4/rgbds-macos.zip",
+            .hash = "N-V-__8AAI4HKQChmNwcIhSE5GQ3BnOxRo9i5sBPHPPc4mio",
+            .lazy = true,
+        },
+        .rgbds_win64 = .{
+            .url = "https://github.com/gbdev/rgbds/releases/download/v1.0.4/rgbds-win64.zip",
+            .hash = "N-V-__8AAACiHwDkry9a205b7sBnHe-2nNmFe5l-NSuRE6Xl",
+            .lazy = true,
+        },
     },
     .paths = .{
         "build.zig",

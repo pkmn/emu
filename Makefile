@@ -6,6 +6,10 @@ test:
 	zig build --summary all test
 	zig build --summary all -Doptimize=ReleaseFast test
 
+.PHONY: pokered
+pokered:
+	zig build --summary all pokered
+
 .PHONY: sm83
 sm83:
 	zig build --summary all -Doptimize=ReleaseFast sm83

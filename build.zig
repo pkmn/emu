@@ -39,4 +39,47 @@ pub fn build(b: *std.Build) void {
         });
         sm83_step.dependOn(&b.addRunArtifact(sm83_tests).step);
     }
+
+    const pokered_step = b.step("pokered", "Assemble pokered.gbc and pokered.sym");
+    const rgbds_name = rgbdsDepName(b.graph.host.result);
+
+    b.declareDependencyStep(pokered_step, "pokered");
+    if (rgbds_name) |rn| {
+        b.declareDependencyStep(pokered_step, rn);
+    }
+
+    const pokered_dep = b.dependencyStep(pokered_step, "pokered", .{});
+    const rgbds_dep = if (rgbds_name) |rn| b.dependencyStep(pokered_step, rn, .{}) else null;
+    const rgbds_ready = rgbds_name == null or rgbds_dep != null;
+
+    if (pokered_dep != null and rgbds_ready) {
+        const pokered_builder = b.addExecutable(.{
+            .name = "build-pokered",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/tools/pokered.zig"),
+                .target = b.graph.host,
+                .optimize = .debug,
+                .single_threaded = true,
+            }),
+        });
+        const run_pokered = b.addRunArtifact(pokered_builder);
+        run_pokered.addDirectoryArg2(pokered_dep.?.path(""), .{});
+        const pokered_rom = run_pokered.addOutputFileArg("pokered.gbc");
+        const pokered_sym = run_pokered.addOutputFileArg("pokered.sym");
+        run_pokered.addArg(b.graph.zig_exe);
+        if (rgbds_dep) |dep| run_pokered.addDirectoryArg2(dep.path(""), .{});
+
+        b.addNamedLazyPath("pokered.gbc", pokered_rom);
+        b.addNamedLazyPath("pokered.sym", pokered_sym);
+        pokered_step.dependOn(&run_pokered.step);
+    }
+}
+
+fn rgbdsDepName(host: std.Target) ?[]const u8 {
+    return switch (host.os.tag) {
+        .macos => "rgbds_macos",
+        .linux => if (host.cpu.arch == .x86_64) "rgbds_linux_x86_64" else null,
+        .windows => if (host.cpu.arch == .x86_64) "rgbds_win64" else null,
+        else => null,
+    };
 }
