@@ -623,3 +623,33 @@ test "Machine runSlice allows pending IRQ while IME is disabled" {
     try expect(m.cpu.ime);
     try expectEqual(@as(u8, 0), m.bus.io[gb.IO.IF] & gb.cpu.INT_SERIAL);
 }
+
+test "CPU illegal SM83 opcodes lock up instead of crashing" {
+    // 1. Illegal opcode in WRAM (stepInstruction path)
+    var rom = testRom(2);
+    var m: gb.Machine = undefined;
+    m.init(&rom);
+    m.cpu.pc = 0xC000;
+    m.cpu.ime = true;
+    m.bus.writeByteDirect(0xC000, 0xDD);
+    const r1 = m.runSlice(100, 100, false);
+    try expectEqual(@as(?u16, null), r1.trap);
+    try expectEqual(@as(u16, 0xC000), m.cpu.pc);
+    try expect(!m.cpu.ime);
+    try expectEqual(@as(u64, 100), m.cycles);
+
+    // 2. Unpatched 0xD3 in ROM data with TrapTable enabled (runFastSlice ran==0 lockup path)
+    var patched = testRom(2);
+    rom[0x0100] = gb.bus.TRAP_OPCODE;
+    var table: gb.TrapTable = undefined;
+    table.init(&rom, &patched);
+    var m2: gb.Machine = undefined;
+    m2.initWithTraps(&table);
+    m2.cpu.pc = 0x0100;
+    m2.cpu.ime = true;
+    const r2 = m2.runSlice(50, 50, false);
+    try expectEqual(@as(?u16, null), r2.trap);
+    try expectEqual(@as(u16, 0x0100), m2.cpu.pc);
+    try expect(!m2.cpu.ime);
+    try expectEqual(@as(u64, 50), m2.cycles);
+}

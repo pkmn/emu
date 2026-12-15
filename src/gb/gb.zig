@@ -206,6 +206,15 @@ pub const Machine = struct {
                     @call(.never_inline, runFastSlice, .{ self, true, cycle_limit })
                 else
                     @call(.never_inline, runFastSlice, .{ self, false, cycle_limit });
+                if (ran == 0) {
+                    // Unpatched 0xD3 byte in ROM data (not a registered trap): illegal SM83 lockup.
+                    @branchHint(.unlikely);
+                    self.cpu.ime = false;
+                    self.addCycles(1);
+                    self.instructions += 1;
+                    steps += 1;
+                    continue;
+                }
                 steps += ran;
                 if (stop_on_serial_master and b.serial_transfer and b.serial_internal_clock) {
                     return .{ .trap = null, .steps = steps };

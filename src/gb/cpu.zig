@@ -670,8 +670,12 @@ pub const Cpu = struct {
                 break :blk 2;
             },
 
-            // Illegal / undefined SM83 opcodes
-            0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD => unreachable,
+            // Illegal / undefined SM83 opcodes permanently lock up the CPU until reset.
+            0xD3, 0xDB, 0xDD, 0xE3, 0xE4, 0xEB, 0xEC, 0xED, 0xF4, 0xFC, 0xFD => blk: {
+                self.pc -%= 1;
+                self.ime = false;
+                break :blk 1;
+            },
         };
     }
 
