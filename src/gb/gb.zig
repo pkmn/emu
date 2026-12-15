@@ -97,7 +97,7 @@ pub const Machine = struct {
         assert(self.cpu.pc < 0x8000);
         assert(!self.bus.track_uninit and !self.bus.vblank_irq);
         assert(!self.cpu.halted and !self.cpu.halt_bug and !self.cpu.ime_delay);
-        assert((self.bus.ie & self.bus.io[bus.IO.IF] & 0x1F) == 0);
+        assert(!self.cpu.ime or (self.bus.ie & self.bus.io[bus.IO.IF] & 0x1F) == 0);
         assert(patched_traps == (self.bus.trap_table != null));
 
         var cpu_reg = self.cpu;

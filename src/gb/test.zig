@@ -594,3 +594,32 @@ test "TrapTable patched 0xD3 traps preserve ROM reads and bank switching" {
     m.stepNoTrap();
     try expectEqual(@as(u8, 3), m.cpu.a);
 }
+
+test "Machine runSlice allows pending IRQ while IME is disabled" {
+    var rom = testRom(2);
+    // 0x0100: LD A, 1; EI; NOP; INC A
+    rom[0x0100] = 0x3E;
+    rom[0x0101] = 0x01;
+    rom[0x0102] = 0xFB; // EI (enables IME after following instruction)
+    rom[0x0103] = 0x00; // NOP
+    rom[0x0104] = 0x3C; // INC A (not reached before serial ISR at 0x0058)
+    // Serial ISR at 0x0058: LD A, 0x42; RETI
+    rom[0x0058] = 0x3E;
+    rom[0x0059] = 0x42;
+    rom[0x005A] = 0xD9;
+
+    var m: gb.Machine = undefined;
+    m.init(&rom);
+    m.cpu.pc = 0x0100;
+    m.cpu.sp = 0xDFFF;
+    m.cpu.ime = false;
+    m.bus.ie = gb.cpu.INT_SERIAL;
+    m.bus.io[gb.IO.IF] = gb.cpu.INT_SERIAL;
+    m.bus.addTrap(gb.Trap.ANY_BANK, 0x0105, 1);
+
+    const r = m.runSlice(10_000, 10_000, false);
+    try expectEqual(@as(?u16, 1), r.trap);
+    try expectEqual(@as(u8, 0x43), m.cpu.a);
+    try expect(m.cpu.ime);
+    try expectEqual(@as(u8, 0), m.bus.io[gb.IO.IF] & gb.cpu.INT_SERIAL);
+}
