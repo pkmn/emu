@@ -461,6 +461,16 @@ fn decodeBoost(raw: u8) i8 {
 /// Verifies that `gb1` (P1) and `gb2` (P2) agree on all observable battle state (mirror check).
 /// Returns null if synced, or a `Diff` describing the first desync.
 pub fn checkMirror(gb1: *const ConsoleSnapshot, gb2: *const ConsoleSnapshot) ?Diff {
+    return checkMirrorInner(gb1, gb2, false);
+}
+
+/// Same as `checkMirror`, but ignores transient `flinch`/`recharging` volatiles after `EndOfBattle`
+/// when they are never read again (e.g. Rage+Flinch or Freeze+Recharging on the winning Pokémon).
+pub fn checkMirrorEnd(gb1: *const ConsoleSnapshot, gb2: *const ConsoleSnapshot) ?Diff {
+    return checkMirrorInner(gb1, gb2, true);
+}
+
+fn checkMirrorInner(gb1: *const ConsoleSnapshot, gb2: *const ConsoleSnapshot, at_end: bool) ?Diff {
     if (gb1.rng_index != gb2.rng_index) {
         return Diff.format(
             "DESYNC rng_index: gb1={d} gb2={d}",
@@ -480,8 +490,8 @@ pub fn checkMirror(gb1: *const ConsoleSnapshot, gb2: *const ConsoleSnapshot) ?Di
         );
     }
     const both_alive = gb1.player.active.hp > 0 and gb1.enemy.active.hp > 0;
-    if (diffSideMirror("P1", &gb1.player, &gb2.enemy, both_alive)) |d| return d;
-    if (diffSideMirror("P2", &gb1.enemy, &gb2.player, both_alive)) |d| return d;
+    if (diffSideMirror("P1", &gb1.player, &gb2.enemy, both_alive, at_end)) |d| return d;
+    if (diffSideMirror("P2", &gb1.enemy, &gb2.player, both_alive, at_end)) |d| return d;
     return null;
 }
 
@@ -490,6 +500,7 @@ fn diffSideMirror(
     a: *const SideSnapshot,
     b: *const SideSnapshot,
     check_used_move: bool,
+    at_end: bool,
 ) ?Diff {
     if (a.active_index != b.active_index) {
         return Diff.format(
@@ -534,7 +545,7 @@ fn diffSideMirror(
                 .{ label, a.active.boosts, b.active.boosts },
             );
         }
-        if (diffVolatiles(label, a.active.volatiles, b.active.volatiles)) |d| return d;
+        if (diffVolatiles(label, a.active.volatiles, b.active.volatiles, at_end)) |d| return d;
         if (check_used_move and a.last_used_move != b.last_used_move) {
             return Diff.format(
                 "DESYNC {s} last_used_move: gb1={d} gb2={d}",
@@ -580,7 +591,7 @@ fn diffSideMirror(
     return null;
 }
 
-fn diffVolatiles(label: []const u8, a: Volatiles, b: Volatiles) ?Diff {
+fn diffVolatiles(label: []const u8, a: Volatiles, b: Volatiles, at_end: bool) ?Diff {
     const bool_fields = .{
         "bide",         "thrashing",    "multi_hit", "flinch",     "charging",
         "binding",      "invulnerable", "confusion", "mist",       "focus_energy",
@@ -588,7 +599,9 @@ fn diffVolatiles(label: []const u8, a: Volatiles, b: Volatiles) ?Diff {
         "light_screen", "reflect",      "transform",
     };
     inline for (bool_fields) |field| {
-        if (@field(a, field) != @field(b, field)) {
+        const dead = comptime std.mem.eql(u8, field, "flinch") or
+            std.mem.eql(u8, field, "recharging");
+        if ((!dead or !at_end) and @field(a, field) != @field(b, field)) {
             return Diff.format(
                 "DESYNC {s} volatiles.{s}: gb1={} gb2={}",
                 .{ label, field, @field(a, field), @field(b, field) },

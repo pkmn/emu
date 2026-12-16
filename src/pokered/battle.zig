@@ -510,7 +510,7 @@ pub const LinkBattle = struct {
 
         if (self.yield1 == .battle_end and self.yield2 == .battle_end) {
             self.captureSnapshot();
-            if (state.checkMirror(&self.snap1, &self.snap2)) |diff| {
+            if (state.checkMirrorEnd(&self.snap1, &self.snap2)) |diff| {
                 return .{ .desync = .{ .kind = .mirror_mismatch, .detail = diff } };
             }
             const r1 = self.link.gb1.bus.readByteDirect(self.syms.wBattleResult);
