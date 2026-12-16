@@ -69,7 +69,7 @@ pub fn build(b: *std.Build) void {
         run_pokered.addDirectoryArg2(pokered_dep.?.path(""), .{});
         const pokered_rom = run_pokered.addOutputFileArg("pokered.gbc");
         const pokered_sym = run_pokered.addOutputFileArg("pokered.sym");
-        run_pokered.addArg(b.graph.zig_exe);
+        run_pokered.addFileArg2(.zig_exe, .{ .make_absolute = true });
         if (rgbds_dep) |dep| run_pokered.addDirectoryArg2(dep.path(""), .{});
 
         b.addNamedLazyPath("pokered.gbc", pokered_rom);

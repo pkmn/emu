@@ -39,8 +39,8 @@ jobs:
           version: 0.18.0-dev.1708+99ab0934a
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/zig/p
-          key: zig-pkg-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
+          path: zig-pkg
+          key: zig-pkg-sm83-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
       - run: zig build --summary all -Doptimize=ReleaseFast sm83
 
   pokered:
@@ -52,6 +52,6 @@ jobs:
           version: 0.18.0-dev.1708+99ab0934a
       - uses: actions/cache@v4
         with:
-          path: ~/.cache/zig/p
-          key: zig-pkg-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
+          path: zig-pkg
+          key: zig-pkg-pokered-${{ runner.os }}-${{ hashFiles('build.zig.zon') }}
       - run: zig build --summary all -Doptimize=ReleaseFast test-pokered
