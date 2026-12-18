@@ -1,7 +1,17 @@
+const builtin = @import("builtin");
 const cpu = @import("cpu.zig");
 const std = @import("std");
 
 const assert = std.debug.assert;
+
+const cold_cc: std.lang.CallingConvention = if (builtin.zig_backend == .stage2_llvm)
+    switch (builtin.cpu.arch) {
+        .aarch64, .aarch64_be => .{ .aarch64_preserve_most = .{} },
+        .x86_64 => .{ .x86_64_preserve_most = .{} },
+        else => .auto,
+    }
+else
+    .auto;
 
 /// Hardware I/O register offsets from 0xFF00.
 pub const IO = struct {
@@ -27,11 +37,11 @@ pub const IO = struct {
     pub const WX = 0x4B;
 };
 
-pub const Trap = struct {
+pub const Trap = extern struct {
     /// ROM bank (0..N), or ANY_BANK (0xFF) for bank-independent addresses (ROM0 / RAM / HRAM).
-    bank: u8,
     addr: u16,
     id: u16,
+    bank: u8,
 
     pub const ANY_BANK: u8 = 0xFF;
 };
@@ -47,12 +57,13 @@ pub const TRAP_OPCODE: u8 = 0xD3;
 /// per-console trap storage and zero per-instruction trap-bitset lookups in
 /// `Machine.runFastSlice`). Data reads (`Bus.read`, `peek`, DMA, operand fetches) continue
 /// reading `raw_rom` unmodified.
-pub const TrapTable = struct {
-    raw_rom: []const u8,
-    patched_rom: []u8,
+pub const TrapTable = extern struct {
+    raw_rom_ptr: [*]const u8,
+    raw_rom_len: usize,
+    patched_rom_ptr: [*]u8,
+    len: usize = 0,
     traps: [MAX_TRAPS]Trap = undefined,
     slots: [TRAP_HASH_SIZE]Trap = undefined,
-    len: usize = 0,
 
     inline fn hash(pc: u16) usize {
         return (@as(usize, pc) ^ (@as(usize, pc) >> 5)) & TRAP_HASH_MASK;
@@ -66,8 +77,9 @@ pub const TrapTable = struct {
         assert(raw_rom.ptr != patched_buf.ptr);
 
         @memcpy(patched_buf, raw_rom);
-        self.raw_rom = raw_rom;
-        self.patched_rom = patched_buf;
+        self.raw_rom_ptr = raw_rom.ptr;
+        self.raw_rom_len = raw_rom.len;
+        self.patched_rom_ptr = patched_buf.ptr;
         self.len = 0;
         for (&self.slots) |*s| s.* = .{ .bank = 0, .addr = 0, .id = 0 };
     }
@@ -87,15 +99,15 @@ pub const TrapTable = struct {
             addr
         else
             @as(usize, stored_bank) * 0x4000 + (addr - 0x4000);
-        assert(off < self.raw_rom.len);
-        assert(self.patched_rom[off] != TRAP_OPCODE);
+        assert(off < self.raw_rom_len);
+        assert(self.patched_rom_ptr[off] != TRAP_OPCODE);
         const entry: Trap = .{ .bank = stored_bank, .addr = addr, .id = id };
         self.traps[self.len] = entry;
         self.len += 1;
         var slot = hash(addr);
         while (self.slots[slot].id != 0) : (slot = (slot + 1) & TRAP_HASH_MASK) {}
         self.slots[slot] = entry;
-        self.patched_rom[off] = TRAP_OPCODE;
+        self.patched_rom_ptr[off] = TRAP_OPCODE;
     }
 
     pub fn lookup(self: *const TrapTable, bank: u8, pc: u16) ?u16 {
@@ -113,7 +125,7 @@ pub const TrapTable = struct {
     }
 };
 
-pub const UninitRead = struct {
+pub const UninitRead = extern struct {
     addr: u16,
     pc: u16,
     bank: u8,
@@ -133,14 +145,20 @@ inline fn bitSet(words: anytype, idx: usize) void {
     words[idx >> 6] |= (@as(u64, 1) << bit);
 }
 
-pub const Bus = struct {
-    // Hot fields grouped in the first cache lines.
+pub const Bus = extern struct {
+    // Hot fields grouped in the first cache lines (extern layout guarantees exact offsets).
     rom_ptr: [*]const u8,
     rom_bank_ptr: [*]const u8,
+    rom_bank_base: [*]const u8,
     code_rom_ptr: [*]const u8,
     code_bank_ptr: [*]const u8,
     trap_table: ?*const TrapTable,
     rom_len: usize,
+    trap_len: usize,
+    m_cycles: u64,
+    div_reset_cycle: u64,
+    // Set by slow I/O writes (SC master start, pending IE/IF) to break out of fast runSlice loop.
+    io_event: bool,
     rom_bank_mask: u8,
     rom_bank: u8,
     ram_bank: u8,
@@ -156,27 +174,22 @@ pub const Bus = struct {
     // Serial transfer trigger state (observed by link.zig).
     serial_transfer: bool,
     serial_internal_clock: bool,
-    // Set by slow I/O writes (SC master start, pending IE/IF) to break out of fast runSlice loop.
-    io_event: bool,
     // Optional uninitialized WRAM/HRAM read tracker for harness bringup.
     track_uninit: bool,
     trace_pc: u16,
-    trap_len: usize,
-    m_cycles: u64,
-    div_reset_cycle: u64,
 
     io: [0x80]u8,
     hram: [0x7F]u8,
     wram: [0x2000]u8,
 
-    // Fast PC-trap lookup (4 KiB bitset covers ROM 0x0000..0x7FFF in L1 cache).
-    trap_bits: [TRAP_WORDS]u64,
-    traps: [MAX_TRAPS]Trap,
-
     // Colder memory regions placed after hot state.
     vram: [0x2000]u8,
     oam: [0xA0]u8,
     sram: [4 * 0x2000]u8,
+
+    // Fallback unpatched PC-trap lookup (only used when `trap_table == null`).
+    trap_bits: [TRAP_WORDS]u64,
+    traps: [MAX_TRAPS]Trap,
 
     // Debug-only uninitialized RAM tracker storage.
     wram_init: [WRAM_INIT_WORDS]u64,
@@ -204,14 +217,14 @@ pub const Bus = struct {
     /// Initializes the bus in-place with a shared `0xD3`-patched `TrapTable` for zero-cost
     /// trap dispatch in `Machine.runFastSlice` (no per-instruction bitset lookup).
     pub fn initWithTraps(self: *Bus, table: *const TrapTable) void {
-        const rom = table.raw_rom;
-        const banks = rom.len / 0x4000;
+        const rom_len = table.raw_rom_len;
+        const banks = rom_len / 0x4000;
         assert(banks >= 2 and banks <= 256 and std.math.isPowerOfTwo(banks));
 
-        self.rom_ptr = rom.ptr;
-        self.code_rom_ptr = table.patched_rom.ptr;
+        self.rom_ptr = table.raw_rom_ptr;
+        self.code_rom_ptr = table.patched_rom_ptr;
         self.trap_table = table;
-        self.rom_len = rom.len;
+        self.rom_len = rom_len;
         self.rom_bank_mask = @intCast(banks - 1);
         self.trap_len = 0;
         self.sram_dirty = true;
@@ -222,6 +235,7 @@ pub const Bus = struct {
     pub fn reset(self: *Bus) void {
         self.rom_bank = 1;
         self.rom_bank_ptr = self.rom_ptr + 0x4000;
+        self.rom_bank_base = self.rom_ptr;
         self.code_bank_ptr = self.code_rom_ptr + 0x4000;
         self.ram_bank = 0;
         self.ram_enabled = false;
@@ -260,6 +274,7 @@ pub const Bus = struct {
         self.rom_bank = actual;
         const off = @as(usize, actual) * 0x4000;
         self.rom_bank_ptr = self.rom_ptr + off;
+        self.rom_bank_base = self.rom_bank_ptr - 0x4000;
         self.code_bank_ptr = self.code_rom_ptr + off;
     }
 
@@ -446,8 +461,10 @@ pub const Bus = struct {
         cycles: u64,
 
         pub inline fn fetch(self: FastView, pc: u16) u8 {
-            if (pc < 0x8000) {
-                return if (pc < 0x4000) self.b.rom_ptr[pc] else self.b.rom_bank_ptr[pc - 0x4000];
+            if (pc < 0x4000) {
+                return self.b.rom_ptr[pc];
+            } else if (pc < 0x8000) {
+                return self.b.rom_bank_base[pc];
             } else {
                 @branchHint(.cold);
                 return @call(.never_inline, readSlowCycles, .{ self.b, pc, self.cycles });
@@ -486,13 +503,13 @@ pub const Bus = struct {
         }
     };
 
-    fn readSlowCycles(self: *Bus, addr: u16, cycles: u64) u8 {
+    fn readSlowCycles(self: *Bus, addr: u16, cycles: u64) callconv(cold_cc) u8 {
         @branchHint(.cold);
         self.m_cycles = cycles;
         return self.readSlow(addr);
     }
 
-    fn writeSlowCycles(self: *Bus, addr: u16, val: u8, cycles: u64) void {
+    fn writeSlowCycles(self: *Bus, addr: u16, val: u8, cycles: u64) callconv(cold_cc) void {
         @branchHint(.cold);
         self.m_cycles = cycles;
         self.writeSlow(addr, val);
