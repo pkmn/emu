@@ -118,9 +118,7 @@ pub const Cpu = struct {
             self.halt_bug = false;
         }
 
-        const cycles = switch (op) {
-            inline 0x00...0xFF => |opc| self.execComptime(bus, opc),
-        };
+        const cycles = self.exec(bus, op);
 
         if (enable_ime) {
             @branchHint(.unlikely);
@@ -165,8 +163,8 @@ pub const Cpu = struct {
         return (hi << 8) | lo;
     }
 
-    inline fn readR8(self: Cpu, bus: anytype, idx: u3) u8 {
-        return switch (idx) {
+    inline fn readR8(self: Cpu, bus: anytype, idx: anytype) u8 {
+        return switch (@as(u3, idx)) {
             0 => self.b,
             1 => self.c,
             2 => self.d,
@@ -178,8 +176,8 @@ pub const Cpu = struct {
         };
     }
 
-    inline fn writeR8(self: *Cpu, bus: anytype, idx: u3, val: u8) void {
-        switch (idx) {
+    inline fn writeR8(self: *Cpu, bus: anytype, idx: anytype, val: u8) void {
+        switch (@as(u3, idx)) {
             0 => self.b = val,
             1 => self.c = val,
             2 => self.d = val,
@@ -191,34 +189,8 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn readR8Comptime(self: Cpu, bus: anytype, comptime idx: u3) u8 {
-        return switch (idx) {
-            0 => self.b,
-            1 => self.c,
-            2 => self.d,
-            3 => self.e,
-            4 => self.h,
-            5 => self.l,
-            6 => bus.read(self.hl()),
-            7 => self.a,
-        };
-    }
-
-    inline fn writeR8Comptime(self: *Cpu, bus: anytype, comptime idx: u3, val: u8) void {
-        switch (idx) {
-            0 => self.b = val,
-            1 => self.c = val,
-            2 => self.d = val,
-            3 => self.e = val,
-            4 => self.h = val,
-            5 => self.l = val,
-            6 => bus.write(self.hl(), val),
-            7 => self.a = val,
-        }
-    }
-
-    inline fn condComptime(self: Cpu, comptime cc: u2) bool {
-        return switch (cc) {
+    inline fn cond(self: Cpu, cc: anytype) bool {
+        return switch (@as(u2, cc)) {
             0 => !self.flagZ(),
             1 => self.flagZ(),
             2 => !self.flagC(),
@@ -239,9 +211,19 @@ pub const Cpu = struct {
         };
     }
 
+    /// Executes a runtime SM83 opcode with compact grouped decoding.
+    pub fn exec(self: *Cpu, bus: anytype, op: u8) u8 {
+        return self.execImpl(bus, op);
+    }
+
     /// Executes a comptime-known SM83 opcode without runtime operand-register switches.
     pub inline fn execComptime(self: *Cpu, bus: anytype, comptime op: u8) u8 {
-        return switch (op) {
+        return self.execImpl(bus, @as(comptime_int, op));
+    }
+
+    inline fn execImpl(self: *Cpu, bus: anytype, op: anytype) u8 {
+        const comptime_op = @TypeOf(op) == comptime_int;
+        return switch (@as(u8, op)) {
             // HALT
             0x76 => blk: {
                 if (!self.ime and (bus.read(0xFFFF) & bus.read(0xFF0F) & 0x1F) != 0) {
@@ -254,17 +236,18 @@ pub const Cpu = struct {
 
             // LD r8, r8
             0x40...0x75, 0x77...0x7F => blk: {
-                const dst: u3 = @truncate(op >> 3);
-                const src: u3 = @truncate(op);
-                self.writeR8Comptime(bus, dst, self.readR8Comptime(bus, src));
+                const dst = if (comptime_op) (op >> 3) & 7 else @as(u3, @truncate(op >> 3));
+                const src = if (comptime_op) op & 7 else @as(u3, @truncate(op));
+                self.writeR8(bus, dst, self.readR8(bus, src));
                 break :blk if (dst == 6 or src == 6) 2 else 1;
             },
 
             // ALU A, r8
             0x80...0xBF => blk: {
-                const src: u3 = @truncate(op);
-                const val = self.readR8Comptime(bus, src);
-                self.aluComptime(@truncate(op >> 3), val);
+                const src = if (comptime_op) op & 7 else @as(u3, @truncate(op));
+                const alu_op = if (comptime_op) (op >> 3) & 7 else @as(u3, @truncate(op >> 3));
+                const val = self.readR8(bus, src);
+                self.alu(alu_op, val);
                 break :blk if (src == 6) 2 else 1;
             },
 
@@ -371,25 +354,25 @@ pub const Cpu = struct {
 
             // INC r8
             0x04, 0x0C, 0x14, 0x1C, 0x24, 0x2C, 0x34, 0x3C => blk: {
-                const r: u3 = @truncate(op >> 3);
-                const val = self.readR8Comptime(bus, r);
-                self.writeR8Comptime(bus, r, self.inc8(val));
+                const r = if (comptime_op) (op >> 3) & 7 else @as(u3, @truncate(op >> 3));
+                const val = self.readR8(bus, r);
+                self.writeR8(bus, r, self.inc8(val));
                 break :blk if (r == 6) 3 else 1;
             },
 
             // DEC r8
             0x05, 0x0D, 0x15, 0x1D, 0x25, 0x2D, 0x35, 0x3D => blk: {
-                const r: u3 = @truncate(op >> 3);
-                const val = self.readR8Comptime(bus, r);
-                self.writeR8Comptime(bus, r, self.dec8(val));
+                const r = if (comptime_op) (op >> 3) & 7 else @as(u3, @truncate(op >> 3));
+                const val = self.readR8(bus, r);
+                self.writeR8(bus, r, self.dec8(val));
                 break :blk if (r == 6) 3 else 1;
             },
 
             // LD r8, d8
             0x06, 0x0E, 0x16, 0x1E, 0x26, 0x2E, 0x36, 0x3E => blk: {
-                const r: u3 = @truncate(op >> 3);
+                const r = if (comptime_op) (op >> 3) & 7 else @as(u3, @truncate(op >> 3));
                 const val = self.fetch8(bus);
-                self.writeR8Comptime(bus, r, val);
+                self.writeR8(bus, r, val);
                 break :blk if (r == 6) 3 else 2;
             },
 
@@ -460,7 +443,11 @@ pub const Cpu = struct {
             // JR cc, e8
             0x20, 0x28, 0x30, 0x38 => blk: {
                 const off: i8 = @bitCast(self.fetch8(bus));
-                if (self.condComptime(@truncate((op - 0x20) >> 3))) {
+                const cc = if (comptime_op)
+                    ((op - 0x20) >> 3) & 3
+                else
+                    @as(u2, @truncate((op - 0x20) >> 3));
+                if (self.cond(cc)) {
                     self.pc +%= @bitCast(@as(i16, off));
                     break :blk 3;
                 }
@@ -494,7 +481,11 @@ pub const Cpu = struct {
 
             // RET cc
             0xC0, 0xC8, 0xD0, 0xD8 => blk: {
-                if (self.condComptime(@truncate((op - 0xC0) >> 3))) {
+                const cc = if (comptime_op)
+                    ((op - 0xC0) >> 3) & 3
+                else
+                    @as(u2, @truncate((op - 0xC0) >> 3));
+                if (self.cond(cc)) {
                     self.pc = self.pop16(bus);
                     break :blk 5;
                 }
@@ -540,7 +531,11 @@ pub const Cpu = struct {
             // JP cc, a16
             0xC2, 0xCA, 0xD2, 0xDA => blk: {
                 const addr = self.fetch16(bus);
-                if (self.condComptime(@truncate((op - 0xC2) >> 3))) {
+                const cc = if (comptime_op)
+                    ((op - 0xC2) >> 3) & 3
+                else
+                    @as(u2, @truncate((op - 0xC2) >> 3));
+                if (self.cond(cc)) {
                     self.pc = addr;
                     break :blk 4;
                 }
@@ -556,7 +551,11 @@ pub const Cpu = struct {
             // CALL cc, a16
             0xC4, 0xCC, 0xD4, 0xDC => blk: {
                 const addr = self.fetch16(bus);
-                if (self.condComptime(@truncate((op - 0xC4) >> 3))) {
+                const cc = if (comptime_op)
+                    ((op - 0xC4) >> 3) & 3
+                else
+                    @as(u2, @truncate((op - 0xC4) >> 3));
+                if (self.cond(cc)) {
                     self.push16(bus, self.pc);
                     self.pc = addr;
                     break :blk 6;
@@ -575,7 +574,11 @@ pub const Cpu = struct {
             // ALU A, d8
             0xC6, 0xCE, 0xD6, 0xDE, 0xE6, 0xEE, 0xF6, 0xFE => blk: {
                 const val = self.fetch8(bus);
-                self.aluComptime(@truncate((op - 0xC6) >> 3), val);
+                const alu_op = if (comptime_op)
+                    ((op - 0xC6) >> 3) & 7
+                else
+                    @as(u3, @truncate((op - 0xC6) >> 3));
+                self.alu(alu_op, val);
                 break :blk 2;
             },
 
@@ -768,8 +771,8 @@ pub const Cpu = struct {
         }
     }
 
-    inline fn aluComptime(self: *Cpu, comptime op: u3, val: u8) void {
-        switch (op) {
+    inline fn alu(self: *Cpu, op: anytype, val: u8) void {
+        switch (@as(u3, op)) {
             // ADD
             0 => {
                 const a = self.a;
