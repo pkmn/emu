@@ -653,3 +653,33 @@ test "CPU illegal SM83 opcodes lock up instead of crashing" {
     try expect(!m2.cpu.ime);
     try expectEqual(@as(u64, 50), m2.cycles);
 }
+
+test "Machine runFastSlice push16 and pop16 WRAM boundary edge cases" {
+    const start_sps = [_]u16{ 0xE000, 0xDFFF, 0xC002, 0xC001, 0xFFFE };
+    for (start_sps) |init_sp| {
+        var rom = testRom(2);
+        // 0x0100: LD BC, 0x1234; PUSH BC; POP DE; HALT
+        rom[0x0100] = 0x01;
+        rom[0x0101] = 0x34;
+        rom[0x0102] = 0x12;
+        rom[0x0103] = 0xC5; // PUSH BC
+        rom[0x0104] = 0xD1; // POP DE
+        rom[0x0105] = 0x76; // HALT
+
+        var patched = testRom(2);
+        var table: gb.TrapTable = undefined;
+        table.init(&rom, &patched);
+
+        var m: gb.Machine = undefined;
+        m.initWithTraps(&table);
+        m.cpu.pc = 0x0100;
+        m.cpu.sp = init_sp;
+        // Enable SRAM so 0xBFFF (for init_sp = 0xC001) is writable
+        m.bus.ram_enabled = true;
+
+        _ = m.runSlice(100, 100, false);
+        try expectEqual(@as(u16, 0x1234), m.cpu.de());
+        try expectEqual(init_sp, m.cpu.sp);
+        try expect(m.cpu.halted);
+    }
+}

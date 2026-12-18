@@ -501,6 +501,34 @@ pub const Bus = extern struct {
                 ),
             }
         }
+
+        pub inline fn push16(self: FastView, sp: u16, val: u16) u16 {
+            const new_sp = sp -% 2;
+            if (sp >= 0xC002 and sp <= 0xE000) {
+                const idx = new_sp - 0xC000;
+                self.b.wram[idx] = @truncate(val);
+                self.b.wram[idx + 1] = @truncate(val >> 8);
+            } else {
+                @branchHint(.cold);
+                @call(.never_inline, push16Slow, .{ self.b, sp, val, self.cycles });
+            }
+            return new_sp;
+        }
+
+        pub inline fn pop16(self: FastView, sp: u16) struct { val: u16, sp: u16 } {
+            if (sp >= 0xC000 and sp <= 0xDFFE) {
+                const idx = sp - 0xC000;
+                const lo: u16 = self.b.wram[idx];
+                const hi: u16 = self.b.wram[idx + 1];
+                return .{ .val = (hi << 8) | lo, .sp = sp +% 2 };
+            } else {
+                @branchHint(.cold);
+                return .{
+                    .val = @call(.never_inline, pop16Slow, .{ self.b, sp, self.cycles }),
+                    .sp = sp +% 2,
+                };
+            }
+        }
     };
 
     fn readSlowCycles(self: *Bus, addr: u16, cycles: u64) callconv(cold_cc) u8 {
@@ -513,6 +541,21 @@ pub const Bus = extern struct {
         @branchHint(.cold);
         self.m_cycles = cycles;
         self.writeSlow(addr, val);
+    }
+
+    fn push16Slow(self: *Bus, sp: u16, val: u16, cycles: u64) callconv(cold_cc) void {
+        @branchHint(.cold);
+        self.m_cycles = cycles;
+        self.write(sp -% 1, @truncate(val >> 8));
+        self.write(sp -% 2, @truncate(val));
+    }
+
+    fn pop16Slow(self: *Bus, sp: u16, cycles: u64) callconv(cold_cc) u16 {
+        @branchHint(.cold);
+        self.m_cycles = cycles;
+        const lo: u16 = self.read(sp);
+        const hi: u16 = self.read(sp +% 1);
+        return (hi << 8) | lo;
     }
 
     pub inline fn read(self: *Bus, addr: u16) u8 {

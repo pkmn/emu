@@ -136,6 +136,11 @@ pub const Cpu = struct {
     }
 
     pub inline fn push16(self: *Cpu, bus: anytype, val: u16) void {
+        const BusT = @TypeOf(bus.*);
+        if (@hasDecl(BusT, "push16")) {
+            self.sp = bus.push16(self.sp, val);
+            return;
+        }
         self.sp -%= 1;
         bus.write(self.sp, @truncate(val >> 8));
         self.sp -%= 1;
@@ -143,6 +148,12 @@ pub const Cpu = struct {
     }
 
     pub inline fn pop16(self: *Cpu, bus: anytype) u16 {
+        const BusT = @TypeOf(bus.*);
+        if (@hasDecl(BusT, "pop16")) {
+            const res = bus.pop16(self.sp);
+            self.sp = res.sp;
+            return res.val;
+        }
         const lo: u16 = bus.read(self.sp);
         self.sp +%= 1;
         const hi: u16 = bus.read(self.sp);
