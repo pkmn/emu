@@ -458,7 +458,12 @@ pub const Bus = extern struct {
     /// and syncing `b.m_cycles` lazily only on cold I/O slow paths.
     pub const FastView = struct {
         b: *Bus,
-        cycles: u64,
+        slice_end: *const u64,
+        rem: i64,
+
+        inline fn currentCycles(self: FastView) u64 {
+            return self.slice_end.* - @as(u64, @intCast(self.rem)) - 1;
+        }
 
         pub inline fn fetch(self: FastView, pc: u16) u8 {
             if (pc < 0x4000) {
@@ -467,7 +472,7 @@ pub const Bus = extern struct {
                 return self.b.rom_bank_base[pc];
             } else {
                 @branchHint(.cold);
-                return @call(.never_inline, readSlowCycles, .{ self.b, pc, self.cycles });
+                return @call(.never_inline, readSlowCycles, .{ self.b, pc, self.currentCycles() });
             }
         }
 
@@ -480,8 +485,8 @@ pub const Bus = extern struct {
                 7 => if (addr >= 0xFF80 and addr < 0xFFFF)
                     self.b.hram[addr - 0xFF80]
                 else
-                    @call(.never_inline, readSlowCycles, .{ self.b, addr, self.cycles }),
-                5 => @call(.never_inline, readSlowCycles, .{ self.b, addr, self.cycles }),
+                    @call(.never_inline, readSlowCycles, .{ self.b, addr, self.currentCycles() }),
+                5 => @call(.never_inline, readSlowCycles, .{ self.b, addr, self.currentCycles() }),
             };
         }
 
@@ -492,12 +497,16 @@ pub const Bus = extern struct {
                 7 => if (addr >= 0xFF80 and addr < 0xFFFF) {
                     self.b.hram[addr - 0xFF80] = val;
                 } else {
-                    @call(.never_inline, writeSlowCycles, .{ self.b, addr, val, self.cycles });
+                    @call(
+                        .never_inline,
+                        writeSlowCycles,
+                        .{ self.b, addr, val, self.currentCycles() },
+                    );
                 },
                 0, 1, 2, 3, 5 => @call(
                     .never_inline,
                     writeSlowCycles,
-                    .{ self.b, addr, val, self.cycles },
+                    .{ self.b, addr, val, self.currentCycles() },
                 ),
             }
         }
@@ -510,7 +519,7 @@ pub const Bus = extern struct {
                 self.b.wram[idx + 1] = @truncate(val >> 8);
             } else {
                 @branchHint(.cold);
-                @call(.never_inline, push16Slow, .{ self.b, sp, val, self.cycles });
+                @call(.never_inline, push16Slow, .{ self.b, sp, val, self.currentCycles() });
             }
             return new_sp;
         }
@@ -524,7 +533,7 @@ pub const Bus = extern struct {
             } else {
                 @branchHint(.cold);
                 return .{
-                    .val = @call(.never_inline, pop16Slow, .{ self.b, sp, self.cycles }),
+                    .val = @call(.never_inline, pop16Slow, .{ self.b, sp, self.currentCycles() }),
                     .sp = sp +% 2,
                 };
             }

@@ -654,6 +654,30 @@ test "CPU illegal SM83 opcodes lock up instead of crashing" {
     try expectEqual(@as(u64, 50), m2.cycles);
 }
 
+test "Machine runSlice handles cross-bank unpatched trap address collision" {
+    var rom = testRom(4);
+    // Bank 1 @ 0x4000: LD A, 0x55; HALT
+    rom[0x4000] = 0x3E;
+    rom[0x4001] = 0x55;
+    rom[0x4002] = 0x76;
+    // Bank 2 @ 0x4000: LD A, 0x99; HALT
+    rom[0x8000] = 0x3E;
+    rom[0x8001] = 0x99;
+    rom[0x8002] = 0x76;
+
+    var m: gb.Machine = undefined;
+    m.init(&rom);
+    // Trap registered on bank 2 @ 0x4000 collides with bank 1 @ 0x4000 in trap_bits
+    m.bus.addTrap(2, 0x4000, 77);
+    m.cpu.pc = 0x4000;
+    m.bus.setRomBank(1);
+
+    const r = m.runSlice(100, 100, false);
+    try expectEqual(@as(?u16, null), r.trap);
+    try expectEqual(@as(u8, 0x55), m.cpu.a);
+    try expect(m.cpu.halted);
+}
+
 test "Machine runFastSlice push16 and pop16 WRAM boundary edge cases" {
     const start_sps = [_]u16{ 0xE000, 0xDFFF, 0xC002, 0xC001, 0xFFFE };
     for (start_sps) |init_sp| {
